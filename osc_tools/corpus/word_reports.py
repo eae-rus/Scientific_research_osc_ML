@@ -49,6 +49,47 @@ def _load(path):
     return json.loads(path.read_text(encoding="utf-8-sig"))
 
 
+def corpus_output(source, private_output):
+    source = source.resolve()
+    return private_output.resolve() / f"{source.name}-{_digest(os.path.normcase(str(source)))[:12]}"
+
+
+def add_case_summary(inventory):
+    """Count reports per case from either a new or an existing inventory."""
+    decisions = {}
+    for row in inventory["documents"]:
+        decisions.setdefault(row["case_id"], Counter())[row["decision"]] += 1
+    summary = {
+        "total": len(inventory["cases"]), "with_report": 0, "with_multiple_reports": 0,
+        "with_report_no_pending": 0, "without_report_pending": 0, "without_report_no_pending": 0,
+    }
+    for case in inventory["cases"]:
+        counts = decisions.get(case["case_id"], Counter())
+        report_count = counts["report"]
+        pending_count = sum(counts[status] for status in ("review", "read_error", "ocr_required"))
+        case.update(decision_counts=dict(counts), report_count=report_count, pending_count=pending_count)
+        if report_count:
+            summary["with_report"] += 1
+            summary["with_multiple_reports"] += report_count > 1
+            summary["with_report_no_pending"] += pending_count == 0
+        elif pending_count:
+            summary["without_report_pending"] += 1
+        else:
+            summary["without_report_no_pending"] += 1
+    inventory["case_summary"] = summary
+    return summary
+
+
+def print_case_summary(summary):
+    print(
+        f"Комплекты — всего {summary['total']}, с отчётами {summary['with_report']}, "
+        f"с несколькими отчётами {summary['with_multiple_reports']}.\n"
+        f"С отчётом и без спорных или нечитаемых файлов {summary['with_report_no_pending']}.\n"
+        f"Без отчёта — ждут проверки {summary['without_report_pending']}, "
+        f"без кандидатов на уточнение {summary['without_report_no_pending']}."
+    )
+
+
 @contextmanager
 def _corpus_lock(path):
     with path.open("a+b") as lock:
@@ -164,6 +205,7 @@ def _scan(source, output, years, seed_registry, overrides, project, python):
         "source_root": str(source), "years": list(years), "case_registry": registry,
         "cases": cases, "documents": documents, "counts": dict(Counter(d["decision"] for d in documents)),
     }
+    add_case_summary(inventory)
     write_json(inventory_path, inventory)
     return inventory
 
@@ -276,11 +318,12 @@ def run_word_reports(
         raise ValueError("Лимит коротких запросов должен быть неотрицательным")
     if any(value not in ("report", "other") for value in overrides.values()):
         raise ValueError("Допустимые ручные решения — report и other")
-    output = private_output.resolve() / f"{source.name}-{_digest(os.path.normcase(str(source)))[:12]}"
+    output = corpus_output(source, private_output)
     output.mkdir(parents=True, exist_ok=True)
     with _corpus_lock(output / ".lock"):
         inventory = _scan(source, output, years, seed_registry, overrides, industry_project, industry_python)
         print(f"Отбор {json.dumps(inventory['counts'], ensure_ascii=False)}\nРеестр {output / 'inventory.json'}")
+        print_case_summary(inventory["case_summary"])
         if run_qwen and any(d["decision"] in ("report", "review") for d in inventory["documents"]):
             _batch(source, output, inventory, industry_project.resolve(), industry_python.resolve(), review_limit)
     return output
