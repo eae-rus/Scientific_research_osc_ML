@@ -210,7 +210,18 @@ def _scan(source, output, years, seed_registry, overrides, project, python):
     return inventory
 
 
-def _batch(source, output, inventory, project, python, review_limit):
+class BatchWriteError(Exception):
+    """A model call should not follow a failed write to the output directory."""
+
+
+def _save_batch_json(path, value):
+    try:
+        write_json(path, value)
+    except OSError as exc:
+        raise BatchWriteError(f"Не удалось сохранить результат в {path}: {exc}") from exc
+
+
+def _batch(source, output, inventory, project, python, review_limit, report_limit=None):
     probe = call_industry(project, python, "probe")
     if "error" in probe:
         raise RuntimeError(probe["error"])
@@ -223,17 +234,39 @@ def _batch(source, output, inventory, project, python, review_limit):
     for directory in (records, cache, work):
         directory.mkdir(parents=True, exist_ok=True)
     outcomes = []
+    outcome_counts = Counter()
     review_calls = 0
+    parse_requests = 0
     stopped_by_api = False
+    stop_reason = None
+    stop_marker = output / "STOP"
     metadata = {
         "model": probe["model"], "parser_revision": fingerprint, "system": "tool_assisted",
         "documents": documents,
     }
     manifest_path = run / "run.json"
-    write_json(manifest_path, {**metadata, "status": "in_progress"})
+    checkpoint_path = run / "checkpoint.json"
+
+    def save_checkpoint(status):
+        _save_batch_json(checkpoint_path, {
+            "status": status, "counts": dict(outcome_counts),
+            "not_reached": len(documents) - len(outcomes),
+            "current_or_last": outcomes[-1] if outcomes else None,
+            "review_calls": review_calls, "parse_requests": parse_requests,
+        })
+
+    _save_batch_json(manifest_path, {**metadata, "status": "in_progress"})
+    save_checkpoint("in_progress")
     completed = False
     try:
         for index, row in enumerate(documents, 1):
+            try:
+                stop_marker.unlink()
+            except FileNotFoundError:
+                pass
+            else:
+                stop_reason = "requested"
+                break
             _progress("Разбор отчётов", index - 1, len(documents))
             path = source / row["path"]
             document_id = row["document_id"]
@@ -252,12 +285,13 @@ def _batch(source, output, inventory, project, python, review_limit):
                         continue
                     else:
                         review_calls += 1
+                        save_checkpoint("in_progress")
                         response = call_industry(
                             project, python, "classify", document_id=document_id,
                             name=path.name, preview=row["preview"],
                         )
                     if "error" not in response:
-                        write_json(cached, response)
+                        _save_batch_json(cached, response)
                         outcome["qwen_decision"] = response["decision"]
                         if response["decision"] != "report":
                             outcome["status"] = response["decision"]
@@ -266,11 +300,19 @@ def _batch(source, output, inventory, project, python, review_limit):
                         outcome.update(status="error", error=response["error"])
                         if response["api_error"]:
                             stopped_by_api = True
+                            stop_reason = "api_error"
                             break
                         continue
                 key = _digest(fingerprint, document_id, row["sha256"])
                 cached = cache / f"record-{key}.json"
                 reused = cached.is_file()
+                if not reused and report_limit is not None and parse_requests >= report_limit:
+                    outcome["status"] = "report_limit"
+                    stop_reason = "report_limit"
+                    break
+                if not reused:
+                    parse_requests += 1
+                    save_checkpoint("in_progress")
                 response = (
                     {"record": _load(cached)} if reused else call_industry(
                         project, python, "parse", document_id=document_id, path=str(path), work_dir=str(work),
@@ -280,26 +322,43 @@ def _batch(source, output, inventory, project, python, review_limit):
                     outcome.update(status="error", error=response["error"])
                     if response["api_error"]:
                         stopped_by_api = True
+                        stop_reason = "api_error"
                         break
                     continue
                 if sha256(path) != row["sha256"]:
                     raise ValueError("Документ изменился во время разбора")
                 if not reused:
-                    write_json(cached, response["record"])
-                write_json(records / f"{document_id}.json", response["record"])
+                    _save_batch_json(cached, response["record"])
+                _save_batch_json(records / f"{document_id}.json", response["record"])
                 outcome["status"] = "reused" if reused else "parsed"
+            except KeyboardInterrupt:
+                outcome["status"] = "interrupted"
+                stop_reason = "interrupted"
+                raise
+            except BatchWriteError:
+                outcome["status"] = "write_error"
+                stop_reason = "write_error"
+                raise
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 outcome.update(status="error", error=f"{type(exc).__name__}: {exc}")
+            finally:
+                outcome_counts[outcome["status"]] += 1
+                if outcome["status"] != "write_error":
+                    save_checkpoint("in_progress")
         if len(outcomes) == len(documents):
             _progress("Разбор отчётов", len(outcomes), len(documents))
             completed = all(row["status"] in ("parsed", "reused", "other") for row in outcomes)
     finally:
-        counts = dict(Counter(row["status"] for row in outcomes))
-        write_json(manifest_path, {
-            **metadata, "status": "complete" if completed else "incomplete",
+        outcome_counts = Counter(row["status"] for row in outcomes)
+        counts = dict(outcome_counts)
+        status = "complete" if completed else "incomplete"
+        _save_batch_json(manifest_path, {
+            **metadata, "status": status, "stop_reason": stop_reason,
             "outcomes": outcomes, "counts": counts,
-            "review_calls": review_calls, "not_reached": len(documents) - len(outcomes),
+            "review_calls": review_calls, "parse_requests": parse_requests,
+            "not_reached": len(documents) - len(outcomes),
         })
+        save_checkpoint(status)
     print(f"\nРазбор {json.dumps(counts, ensure_ascii=False)}\nРезультаты {run}")
     if stopped_by_api:
         raise RuntimeError(f"Разбор остановлен из-за ответа API. Подробности в {manifest_path}")
@@ -309,6 +368,7 @@ def _batch(source, output, inventory, project, python, review_limit):
 def run_word_reports(
     source: Path, private_output: Path, *, years=(), seed_registry=None, overrides=None,
     run_qwen=False, industry_project=None, industry_python=None, review_limit=4,
+    report_limit=None, resume_inventory=False,
 ):
     source = source.resolve(strict=True)
     if not source.is_dir() or private_output.resolve().is_relative_to(source):
@@ -316,14 +376,22 @@ def run_word_reports(
     overrides = overrides or {}
     if review_limit < 0:
         raise ValueError("Лимит коротких запросов должен быть неотрицательным")
+    if report_limit is not None and report_limit < 1:
+        raise ValueError("Лимит разбора отчётов должен быть положительным")
     if any(value not in ("report", "other") for value in overrides.values()):
         raise ValueError("Допустимые ручные решения — report и other")
     output = corpus_output(source, private_output)
     output.mkdir(parents=True, exist_ok=True)
     with _corpus_lock(output / ".lock"):
-        inventory = _scan(source, output, years, seed_registry, overrides, industry_project, industry_python)
+        if resume_inventory:
+            inventory = _load(output / "inventory.json")
+            if Path(inventory["source_root"]).resolve() != source or set(inventory["years"]) != set(years):
+                raise ValueError("Годы или корень изменились. Запусти обычный обход для нового реестра.")
+        else:
+            inventory = _scan(source, output, years, seed_registry, overrides, industry_project, industry_python)
         print(f"Отбор {json.dumps(inventory['counts'], ensure_ascii=False)}\nРеестр {output / 'inventory.json'}")
-        print_case_summary(inventory["case_summary"])
+        print_case_summary(add_case_summary(inventory))
         if run_qwen and any(d["decision"] in ("report", "review") for d in inventory["documents"]):
-            _batch(source, output, inventory, industry_project.resolve(), industry_python.resolve(), review_limit)
+            _batch(source, output, inventory, industry_project.resolve(), industry_python.resolve(),
+                   review_limit, report_limit)
     return output
