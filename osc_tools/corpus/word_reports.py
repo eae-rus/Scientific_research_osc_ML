@@ -1,4 +1,4 @@
-"""Отбор Word-отчётов из годового архива и сохранение IncidentRecord."""
+"""Отбор отчётов Word и PDF из годового архива и сохранение IncidentRecord."""
 
 from collections import Counter
 from contextlib import contextmanager
@@ -18,7 +18,9 @@ from .industry_reports import call_industry
 
 
 WORD_EXTENSIONS = {".doc", ".docx"}
+REPORT_EXTENSIONS = WORD_EXTENSIONS | {".pdf"}
 PREVIEW_LIMIT = 1800
+PDF_PREVIEW_PAGES = 3
 REPORT_TITLE = re.compile(
     r"\bсправка\s+(?:о\s+работе|по\s+работе|о\s+нарушении|об\s+отключении)"
     r"|\b(?:акт|отч[её]т)\s+(?:расследования|о\s+(?:технологическом\s+)?нарушении)",
@@ -27,6 +29,16 @@ REPORT_TITLE = re.compile(
 REPORT_FORM = re.compile(r"\bход\s+события\s*\|\s*отключение|краткое описание события", re.IGNORECASE)
 REPORT_FORM_FIELDS = ("вид справки", "сработавшие устройства рза")
 OTHER_TITLE = re.compile(r"^(?:[\d.\- ]+)?(?:протокол|инструкция|руководство)\b", re.IGNORECASE)
+PROTECTION_PROTOCOL = re.compile(
+    r"\bпротокол\s+(?:проверки|испытаний)\s+(?:микропроцессорного\s+)?"
+    r"(?:терминала|устройств[ао])\s+(?:\w+\s+){0,3}(?:рза?|защит\w*)\b",
+    re.IGNORECASE,
+)
+ANNEX_PLACEHOLDER = re.compile(r"приложение\s+[№\s]*\d+[.\s]*(?:\[объект\]\s*)*", re.IGNORECASE)
+SETTINGS_LETTER = re.compile(
+    r"о параметрах настройки устройств рза\b.{0,450}направляю вам задания по настройке",
+    re.IGNORECASE,
+)
 
 
 def _digest(*parts):
@@ -61,33 +73,56 @@ def _progress(label, done, total):
         print(f"\r{label} [{bar}] {done}/{total}", end="\n" if done == total or not sys.stdout.isatty() else "", flush=True)
 
 
-def _inspect(path, override):
+def _inspect(path, override, project, python, work):
     if path.name.startswith("~$"):
         return {"decision": "skipped", "reason": "Временный файл Office"}
     try:
         if path.stat().st_size == 0:
             return {"decision": "skipped", "reason": "Пустой файл"}
         digest = sha256(path)
-        source = read_doc(path) if path.suffix.lower() == ".doc" else read_docx(path)
+        suffix = path.suffix.lower()
+        row = {"sha256": digest}
+        if suffix == ".pdf":
+            if project is None or python is None:
+                raise ValueError("Для чтения PDF задай INDUSTRY_PROJECT и INDUSTRY_PYTHON")
+            source = call_industry(project, python, "inspect_pdf", path=str(path),
+                                   work_dir=str(work), preview_limit=PREVIEW_LIMIT,
+                                   preview_pages=PDF_PREVIEW_PAGES)
+            if "error" in source:
+                raise ValueError(source["error"])
+            preview = source["preview"]
+            row.update(page_count=source["page_count"], inspected_pages=source["inspected_pages"],
+                       unreadable_pages=source["unreadable_pages"],
+                       extraction_warnings=source["warnings"])
+            if not preview and source["ocr_required"]:
+                return {**row, "decision": "ocr_required", "reason": "Для скана требуется локальное OCR"}
+        else:
+            source = read_doc(path) if suffix == ".doc" else read_docx(path)
+            preview = " ".join(block["text"] for block in source["blocks"])
+            preview = " ".join(preview.split())[:PREVIEW_LIMIT]
     except Exception as exc:
         return {"decision": "read_error", "reason": f"{type(exc).__name__}: {exc}"}
-    preview = " ".join(block["text"] for block in source["blocks"])
-    preview = " ".join(preview.split())[:PREVIEW_LIMIT]
-    row = {"sha256": digest, "text_method": source["method"]}
+    row["text_method"] = source["method"]
     if not preview:
         return {**row, "decision": "read_error", "reason": "В основном тексте нет доступных фрагментов"}
     if override:
         return {**row, "decision": override, "reason": "Явное решение в файле запуска"}
+    if PROTECTION_PROTOCOL.search(preview):
+        return {**row, "decision": "report", "reason": "Протокол проверки терминала или устройства РЗА"}
+    if ANNEX_PLACEHOLDER.fullmatch(preview):
+        return {**row, "decision": "other", "reason": "Приложение без самостоятельного текста"}
     normalized = preview.casefold()
     report_form = all(field in normalized for field in REPORT_FORM_FIELDS)
     if REPORT_TITLE.search(preview) or REPORT_FORM.search(preview) or report_form:
         return {**row, "decision": "report", "reason": "Найден заголовок или форма справки о событии"}
+    if SETTINGS_LETTER.search(preview):
+        return {**row, "decision": "other", "reason": "Сопроводительное письмо с заданиями по настройке"}
     if OTHER_TITLE.match(path.stem) or OTHER_TITLE.match(preview):
         return {**row, "decision": "other", "reason": "В имени или заголовке найден признак вспомогательного документа"}
     return {**row, "decision": "review", "reason": "Роль документа требует проверки", "preview": preview}
 
 
-def _scan(source, output, years, seed_registry, overrides):
+def _scan(source, output, years, seed_registry, overrides, project, python):
     inventory_path = output / "inventory.json"
     seed = inventory_path if inventory_path.is_file() else seed_registry
     registry = _load(seed)["case_registry"] if seed else {}
@@ -97,7 +132,7 @@ def _scan(source, output, years, seed_registry, overrides):
         raise ValueError("Реестр содержит неверные или повторные ID комплектов")
     next_id = max((int(value[5:]) for value in registry.values()), default=0) + 1
     cases, documents = [], []
-    for case in discover_case_sources(source, years, extensions=WORD_EXTENSIONS):
+    for case in discover_case_sources(source, years, extensions=REPORT_EXTENSIONS):
         if case["key"] not in registry:
             if next_id > 999999:
                 raise ValueError("Закончились ID комплектов")
@@ -106,20 +141,25 @@ def _scan(source, output, years, seed_registry, overrides):
         case_id = registry[case["key"]]
         cases.append({"case_id": case_id, "source_folder": case["folder"]})
         for path, _ in case["files"]:
-            if path.suffix.lower() not in WORD_EXTENSIONS:
+            suffix = path.suffix.lower()
+            if suffix not in REPORT_EXTENSIONS:
                 continue
             relative = path.relative_to(source).as_posix()
             documents.append({
-                "document_id": f"word-{_digest(relative)[:24]}",
+                "document_id": f"{'pdf' if suffix == '.pdf' else 'word'}-{_digest(relative)[:24]}",
                 "case_id": case_id, "path": relative,
             })
+    work = output / "work"
+    work.mkdir(exist_ok=True)
     for index, row in enumerate(documents, 1):
         relative = row["path"]
-        row.update(_inspect(source / relative, overrides.get(relative)))
-        _progress("Отбор Word", index, len(documents))
-    by_case = Counter(row["case_id"] for row in documents if row["decision"] != "skipped")
+        row.update(_inspect(source / relative, overrides.get(relative), project, python, work))
+        _progress("Отбор Word и PDF", index, len(documents))
+    by_case = Counter((row["case_id"], row["document_id"].split("-", 1)[0])
+                      for row in documents if row["decision"] != "skipped")
     for case in cases:
-        case["word_candidates"] = by_case[case["case_id"]]
+        case["word_candidates"] = by_case[case["case_id"], "word"]
+        case["pdf_candidates"] = by_case[case["case_id"], "pdf"]
     inventory = {
         "source_root": str(source), "years": list(years), "case_registry": registry,
         "cases": cases, "documents": documents, "counts": dict(Counter(d["decision"] for d in documents)),
@@ -239,7 +279,7 @@ def run_word_reports(
     output = private_output.resolve() / f"{source.name}-{_digest(os.path.normcase(str(source)))[:12]}"
     output.mkdir(parents=True, exist_ok=True)
     with _corpus_lock(output / ".lock"):
-        inventory = _scan(source, output, years, seed_registry, overrides)
+        inventory = _scan(source, output, years, seed_registry, overrides, industry_project, industry_python)
         print(f"Отбор {json.dumps(inventory['counts'], ensure_ascii=False)}\nРеестр {output / 'inventory.json'}")
         if run_qwen and any(d["decision"] in ("report", "review") for d in inventory["documents"]):
             _batch(source, output, inventory, industry_project.resolve(), industry_python.resolve(), review_limit)
