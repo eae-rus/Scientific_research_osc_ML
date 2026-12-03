@@ -6,6 +6,7 @@ data/
 
 # Local closed-source PDR algorithms and private research materials
 private/
+/Вордовские файлы, примеры/
 
 # Ignore __pycache__ folder in all subdirectories
 __pycache__/

@@ -13,7 +13,7 @@ RULE_VERSION = 'in_place_1'
 GENERATED_DIRS = {'_phase6', '_phase6_extracted'}
 
 
-def source_files(folder):
+def source_files(folder, extensions=None):
     """Перечислить первичные файлы, исключив собственные каталоги и ссылки."""
     result = []
     for directory, dirs, files in os.walk(folder,followlinks=False):
@@ -22,6 +22,8 @@ def source_files(folder):
                           (current/n).resolve().is_relative_to(folder))
         for name in sorted(files):
             path = current/name
+            if extensions is not None and path.suffix.lower() not in extensions:
+                continue
             if (not path.is_symlink() and path.resolve().is_relative_to(folder) and
                 name not in {'_phase6_provenance.json','_phase6_record_index.json'}):
                 result.append((path,path.relative_to(folder).as_posix()))
@@ -32,6 +34,27 @@ def file_state(path):
     """Получить быструю сигнатуру для повторного прохода по доверенной рабочей копии."""
     info = path.stat()
     return {'size':info.st_size,'mtime_ns':info.st_mtime_ns}
+
+
+def discover_case_sources(root, years=(), *, extensions=None):
+    """Вернуть папки комплектов и группы отдельных документов корня года."""
+    documents = {'.doc','.docx','.dot','.dotx','.pdf','.rtf'}
+    for year in sorted(root.iterdir()):
+        if (not year.is_dir() or year.is_symlink() or not year.resolve().is_relative_to(root)
+                or not re.fullmatch(r'\d{4}', year.name) or (years and year.name not in years)):
+            continue
+        loose = {}
+        for child in sorted(year.iterdir()):
+            if child.is_symlink() or not child.resolve().is_relative_to(root):
+                continue
+            if child.is_dir() and child.name not in GENERATED_DIRS:
+                folder = child.relative_to(root).as_posix()
+                yield {'key': folder, 'folder': folder, 'input': child, 'files': source_files(child, extensions)}
+            elif child.is_file() and child.suffix.lower() in documents and not child.name.startswith('~$'):
+                loose.setdefault(child.stem,[]).append(child)
+        for stem, files in sorted(loose.items()):
+            folder = year.name+'/'+stem
+            yield {'key': '__loose__/' + folder, 'folder': folder, 'input': None, 'files': [(p, p.name) for p in files]}
 
 
 def prepare_in_place(preparer):
@@ -45,28 +68,11 @@ def prepare_in_place(preparer):
     if len(set(registry.values())) != len(registry) or any(not re.fullmatch(r'case_\d{6}',v) for v in registry.values()):
         raise ValueError('Реестр содержит неверные или повторные ID')
     next_id = max((int(v[5:]) for v in registry.values()),default=0)+1
-    cases = []
-    documents = {'.doc','.docx','.dot','.dotx','.pdf','.rtf'}
-    for year in sorted(root.iterdir()):
-        if not year.is_dir() or year.is_symlink() or not re.fullmatch(r'\d{4}',year.name) or (config.years and year.name not in config.years):
-            continue
-        loose = {}
-        for child in sorted(year.iterdir()):
-            if child.is_symlink():
-                continue
-            if child.is_dir() and child.name not in GENERATED_DIRS:
-                cases.append({'key':child.relative_to(root).as_posix(),'folder':child.relative_to(root).as_posix(),
-                              'input':child,'files':source_files(child)})
-            elif child.is_file() and child.suffix.lower() in documents and not child.name.startswith('~$'):
-                loose.setdefault(child.stem,[]).append(child)
-        for stem, files in sorted(loose.items()):
-            folder = year.name+'/'+stem
-            cases.append({'key':'__loose__/'+folder,'folder':folder,'input':None,'files':[(p,p.name) for p in files]})
     rules = {key:value for key,value in asdict(config).items() if key not in {'years','seed_inventory','verify_unchanged_hashes'}}
     rule_hash = hashlib.sha256(json.dumps([RULE_VERSION,rules],sort_keys=True).encode()).hexdigest()
     processed = skipped = source_checked = 0
     original_cases = []
-    for case in cases:
+    for case in discover_case_sources(root, config.years):
         key = case['key']
         if key not in registry:
             if next_id > 999999:
