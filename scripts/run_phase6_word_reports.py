@@ -25,6 +25,7 @@ INDUSTRY_PROJECT = PROJECT.parent / "ml_industry_project_private"
 VENV_PYTHON = ".venv/Scripts/python.exe" if os.name == "nt" else ".venv/bin/python"
 INDUSTRY_PYTHON = INDUSTRY_PROJECT / VENV_PYTHON
 RUN_QWEN = True
+RESUME_FROM_INVENTORY = True  # F5: продолжить по сохранённому реестру. False — заново обойти архив.
 REVIEW_LIMIT = 10
 REPORT_LIMIT = None  # Например 30 новых разборов за запуск. None означает без лимита.
 REPORT_DECISIONS = {}  # Относительный путь с разделителем / и значение "report" или "other".
@@ -56,11 +57,14 @@ if __name__ == "__main__":
         print(f"Реестр {inventory_path}")
         print_case_summary(add_case_summary(inventory))
         raise SystemExit(0)
-    if args.resume:
+    resume_inventory = args.resume or RESUME_FROM_INVENTORY
+    if resume_inventory:
         if not RUN_QWEN:
             cli.error("Для продолжения разбора установи RUN_QWEN = True.")
         if not (output / "inventory.json").is_file():
-            cli.error(f"Реестр ещё не сохранён: {output / 'inventory.json'}")
+            cli.error(f"Реестр ещё не сохранён: {output / 'inventory.json'}. "
+                      "Для нового обхода установи RESUME_FROM_INVENTORY = False и запусти без --resume.")
+        print(f"Продолжение по сохранённому реестру {output / 'inventory.json'}", flush=True)
 
     seed = (
         PROJECT / "docs/phase_discription/phase_6/case_registry.json"
@@ -71,5 +75,5 @@ if __name__ == "__main__":
         SOURCE_ROOT, OUTPUT_ROOT, years=YEARS, seed_registry=seed, overrides=REPORT_DECISIONS,
         run_qwen=RUN_QWEN, industry_project=INDUSTRY_PROJECT,
         industry_python=INDUSTRY_PYTHON, review_limit=REVIEW_LIMIT,
-        report_limit=REPORT_LIMIT, resume_inventory=args.resume,
+        report_limit=REPORT_LIMIT, resume_inventory=resume_inventory,
     )

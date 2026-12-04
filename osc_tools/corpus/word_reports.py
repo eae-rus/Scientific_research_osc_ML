@@ -9,8 +9,9 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from time import monotonic
 
-from .agent_runtime import write_json
+from .agent_runtime import is_windows_file_access_error, write_json
 from .case_inventory import sha256
 from .document_reading import read_doc, read_docx
 from .in_place import discover_case_sources
@@ -233,6 +234,38 @@ def _batch(source, output, inventory, project, python, review_limit, report_limi
     records, cache, work = run / "records", output / "cache", output / "work"
     for directory in (records, cache, work):
         directory.mkdir(parents=True, exist_ok=True)
+
+    def cached_record(row):
+        key = _digest(fingerprint, row["document_id"], row["sha256"])
+        return cache / f"record-{key}.json"
+
+    def cached_decision(row):
+        key = _digest(fingerprint, row["document_id"], row["sha256"], row["preview"])
+        return cache / f"decision-{key}.json"
+
+    ready, pending_reports, pending_review = [], [], []
+    for row in documents:
+        if cached_record(row).is_file():
+            ready.append(row)
+        elif row["decision"] == "report":
+            pending_reports.append(row)
+        else:
+            try:
+                decision = _load(cached_decision(row))["decision"]
+            except (OSError, ValueError, KeyError, TypeError):
+                decision = None
+            if decision in ("other", "uncertain"):
+                ready.append(row)
+            elif decision == "report":
+                pending_reports.append(row)
+            else:
+                pending_review.append(row)
+    queue = ready + pending_reports + pending_review
+    print(
+        f"Записи и решения в кэше — {len(ready)}. "
+        f"Отчёты к разбору — {len(pending_reports)}, файлы к уточнению — {len(pending_review)}.",
+        flush=True,
+    )
     outcomes = []
     outcome_counts = Counter()
     review_calls = 0
@@ -246,20 +279,33 @@ def _batch(source, output, inventory, project, python, review_limit, report_limi
     }
     manifest_path = run / "run.json"
     checkpoint_path = run / "checkpoint.json"
+    checkpoint_retry_at = 0.0
 
     def save_checkpoint(status):
-        _save_batch_json(checkpoint_path, {
-            "status": status, "counts": dict(outcome_counts),
-            "not_reached": len(documents) - len(outcomes),
-            "current_or_last": outcomes[-1] if outcomes else None,
-            "review_calls": review_calls, "parse_requests": parse_requests,
-        })
+        nonlocal checkpoint_retry_at
+        if status == "in_progress" and monotonic() < checkpoint_retry_at:
+            return
+        try:
+            _save_batch_json(checkpoint_path, {
+                "status": status, "counts": dict(outcome_counts),
+                "not_reached": len(documents) - len(outcomes),
+                "current_or_last": outcomes[-1] if outcomes else None,
+                "review_calls": review_calls, "parse_requests": parse_requests,
+            })
+        except BatchWriteError as exc:
+            if not is_windows_file_access_error(exc.__cause__):
+                raise
+            if not checkpoint_retry_at:
+                print(f"Контрольная точка временно недоступна, разбор продолжается. {exc}", file=sys.stderr)
+            checkpoint_retry_at = monotonic() + 15
+        else:
+            checkpoint_retry_at = 0.0
 
     _save_batch_json(manifest_path, {**metadata, "status": "in_progress"})
     save_checkpoint("in_progress")
     completed = False
     try:
-        for index, row in enumerate(documents, 1):
+        for index, row in enumerate(queue):
             try:
                 stop_marker.unlink()
             except FileNotFoundError:
@@ -267,7 +313,13 @@ def _batch(source, output, inventory, project, python, review_limit, report_limi
             else:
                 stop_reason = "requested"
                 break
-            _progress("Разбор отчётов", index - 1, len(documents))
+            if index < len(ready):
+                _progress("Проверка сохранённых результатов", index, len(ready))
+            else:
+                if ready and index == len(ready):
+                    _progress("Проверка сохранённых результатов", index, index)
+                    print(f"Готовых отчётов из кэша {outcome_counts['reused']}.", flush=True)
+                _progress("Разбор отчётов и уточнение роли", index, len(documents))
             path = source / row["path"]
             document_id = row["document_id"]
             outcome = {"document_id": document_id, "status": "in_progress"}
@@ -275,11 +327,12 @@ def _batch(source, output, inventory, project, python, review_limit, report_limi
             try:
                 if sha256(path) != row["sha256"]:
                     raise ValueError("Документ изменился после локального отбора")
-                if row["decision"] == "review":
-                    key = _digest(fingerprint, document_id, row["sha256"], row["preview"])
-                    cached = cache / f"decision-{key}.json"
-                    if cached.exists():
-                        response = _load(cached)
+                cached = cached_record(row)
+                reused = cached.is_file()
+                if row["decision"] == "review" and not reused:
+                    decision_path = cached_decision(row)
+                    if decision_path.exists():
+                        response = _load(decision_path)
                     elif review_calls >= review_limit:
                         outcome["status"] = "review_limit"
                         continue
@@ -291,7 +344,7 @@ def _batch(source, output, inventory, project, python, review_limit, report_limi
                             name=path.name, preview=row["preview"],
                         )
                     if "error" not in response:
-                        _save_batch_json(cached, response)
+                        _save_batch_json(decision_path, response)
                         outcome["qwen_decision"] = response["decision"]
                         if response["decision"] != "report":
                             outcome["status"] = response["decision"]
@@ -303,9 +356,6 @@ def _batch(source, output, inventory, project, python, review_limit, report_limi
                             stop_reason = "api_error"
                             break
                         continue
-                key = _digest(fingerprint, document_id, row["sha256"])
-                cached = cache / f"record-{key}.json"
-                reused = cached.is_file()
                 if not reused and report_limit is not None and parse_requests >= report_limit:
                     outcome["status"] = "report_limit"
                     stop_reason = "report_limit"
@@ -329,7 +379,9 @@ def _batch(source, output, inventory, project, python, review_limit, report_limi
                     raise ValueError("Документ изменился во время разбора")
                 if not reused:
                     _save_batch_json(cached, response["record"])
-                _save_batch_json(records / f"{document_id}.json", response["record"])
+                record_path = records / f"{document_id}.json"
+                if not reused or not record_path.is_file() or record_path.read_bytes() != cached.read_bytes():
+                    _save_batch_json(record_path, response["record"])
                 outcome["status"] = "reused" if reused else "parsed"
             except KeyboardInterrupt:
                 outcome["status"] = "interrupted"
@@ -346,7 +398,8 @@ def _batch(source, output, inventory, project, python, review_limit, report_limi
                 if outcome["status"] != "write_error":
                     save_checkpoint("in_progress")
         if len(outcomes) == len(documents):
-            _progress("Разбор отчётов", len(outcomes), len(documents))
+            label = "Проверка сохранённых результатов" if len(ready) == len(documents) else "Разбор отчётов и уточнение роли"
+            _progress(label, len(outcomes), len(documents))
             completed = all(row["status"] in ("parsed", "reused", "other") for row in outcomes)
     finally:
         outcome_counts = Counter(row["status"] for row in outcomes)

@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import zipfile
 
 from .case_inventory import folder_inventory, sha256
@@ -40,10 +41,23 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def is_windows_file_access_error(exc):
+    """Include sharing violations and access denied during Windows file replacement."""
+    return getattr(exc, 'winerror', None) in (5, 32, 33)
+
+
 def write_json(path, value):
     """Атомарно заменить служебный JSON в выделенном каталоге результата."""
     temporary = path.with_suffix(path.suffix + '.tmp')
     temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding='utf-8')
+    for delay in (0.05, 0.1, 0.2, 0.4, 0.8):
+        try:
+            os.replace(temporary, path)
+            return
+        except OSError as exc:
+            if not is_windows_file_access_error(exc):
+                raise
+            time.sleep(delay)
     os.replace(temporary, path)
 
 
