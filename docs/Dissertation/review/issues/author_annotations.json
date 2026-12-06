@@ -462,7 +462,7 @@
     },
     {
       "id": "AA034",
-      "file": "docs/Dissertation/manuscript/chapters/ch03_dataset_preparation/sec10_earth_fault_subset.tex",
+      "file": "docs/Dissertation/manuscript/chapters/ch03_dataset_preparation/sec06_earth_fault_subset.tex",
       "original_text": "(Примечание автора: Эмм… А разве это уместно в диссертации, разве здесь есть этот номер v1.7? \nЕсли нет, то прост убери его описание вообще. Но я могу и ошибаться. \nЕсли он внутренний, можно примечанием, для нас оставить. \nКак я раньше делал свои комментарии с полезными ссылками. \nА в итоговой версии, это удаляется и в основном тексте отсутствует. \nНу либо как-то иначе обыграть, а то эта цифра из ниоткуда по сути)",
       "text_sha256": "95f377486c35c53a6f4e3139ca51265d4e017ba12ffbffe46e88952d75367d59",
       "status": "DECISION_RECORDED",
@@ -474,7 +474,7 @@
     },
     {
       "id": "AA035",
-      "file": "docs/Dissertation/manuscript/chapters/ch03_dataset_preparation/sec10_earth_fault_subset.tex",
+      "file": "docs/Dissertation/manuscript/chapters/ch03_dataset_preparation/sec06_earth_fault_subset.tex",
       "original_text": "(Примечание автора: Подожди подожди не надо писать о статье как о чём-то чужом. \nЭто моё и есть, как и все остальные. Да, можно делать ссылку на статью, а тут чуть иначе писать, \nно не надо писать что-то вроде «проверили данные, совпадают», то что берётся из статей – \nпрям факт, ну может и поправили его, но не надо на этом делать акценты, прост более современные факты будут и всё. \nКасается как текущих вставок, так и всех остальных и других частей текста, можешь прям в инструкцию это.)",
       "text_sha256": "c99d8aa72bee46e973c082064c72f0e524d51bd505533831b2660306a4c4e9bd",
       "status": "DECISION_RECORDED",
@@ -486,7 +486,7 @@
     },
     {
       "id": "AA036",
-      "file": "docs/Dissertation/manuscript/chapters/ch03_dataset_preparation/sec10_earth_fault_subset.tex",
+      "file": "docs/Dissertation/manuscript/chapters/ch03_dataset_preparation/sec06_earth_fault_subset.tex",
       "original_text": "(Примечание автора: И тут не надо такого, прост новые цифры, \nа то, что разнятся, можешь примечанием нам, не более. Мы не сравниваем работы, мы вставляем более актуальные их версии.)",
       "text_sha256": "a5752b6b77d5ced334b107ccede37d58b78ee2bfffe5494bd5e44f2e4d4fa1bc",
       "status": "DECISION_RECORDED",
@@ -498,7 +498,7 @@
     },
     {
       "id": "AA037",
-      "file": "docs/Dissertation/manuscript/chapters/ch03_dataset_preparation/sec10_earth_fault_subset.tex",
+      "file": "docs/Dissertation/manuscript/chapters/ch03_dataset_preparation/sec06_earth_fault_subset.tex",
       "original_text": "(Примечание автора: нафиг вот эти слова «заново».)",
       "text_sha256": "0174b443abf8d82ac883f48b37616b0e1fdc7c58e6f03c0273cbb4583947c698",
       "status": "DECISION_RECORDED",
@@ -510,7 +510,7 @@
     },
     {
       "id": "AA038",
-      "file": "docs/Dissertation/manuscript/chapters/ch03_dataset_preparation/sec10_earth_fault_subset.tex",
+      "file": "docs/Dissertation/manuscript/chapters/ch03_dataset_preparation/sec06_earth_fault_subset.tex",
       "original_text": "(Примечание автора: нафиг вот эти слова «исходной статьи», мы делаем более актуальное. \nДа и странно, что не сходится, на самом деле, очень странно, данные ведь те же самые. \nВот обдумай и перепроверь всё это, и скажи, где в старом коде косяки. \nИ кстати, если есть функции и код построения чего-то в старых разделах для статей,\nто не надо прям для каждого графика лепить их тут новые. Надо бы делать систему единой, если много откуда идёт \n– то выносить на уровни выше как-то, в общие инструменты… \nА то я смотрю, много разных функций уже добавила и это надо бы обдумать. Ведь много где начнёт копиться.)",
       "text_sha256": "a00dca92f72025dc8eda6e2f54abcec787f002eff84993c68cc18326710612bc",
       "status": "DECISION_RECORDED",
@@ -522,7 +522,7 @@
     },
     {
       "id": "AA039",
-      "file": "docs/Dissertation/manuscript/chapters/ch03_dataset_preparation/sec10_earth_fault_subset.tex",
+      "file": "docs/Dissertation/manuscript/chapters/ch03_dataset_preparation/sec06_earth_fault_subset.tex",
       "original_text": "(Примечание автора: Прост примечание на будущее, сейчас править не нужно – возможно данный раздел, \nя про всю статистику ОЗЗ, чуть сократить стоит в рамках диссертации, ну и картинки надо будет потом смотреть, \nтут они большие довольно. Ну и расположение рисунков относительно места их вставок.\nПовторюсь, сейчас это править не надо, займёмся позже, когда будем делать вычитку всех глав.)",
       "text_sha256": "3e89321e1c476f03761044870bfac9d01ec6a0a1ff218a7aa442ba976dfb05bf",
       "status": "DECISION_RECORDED",

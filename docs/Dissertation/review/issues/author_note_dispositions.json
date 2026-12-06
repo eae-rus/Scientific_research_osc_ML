@@ -198,37 +198,37 @@
     "display": "S03 прочитано; сохранено для доработки статьи",
     "text_sha256": "58c4d0fa39803bd27c568d21c337ab940293937b24a44fb8a5d1948847f97977"
   },
-  "manuscript/chapters/ch03_dataset_preparation/sec10_earth_fault_subset.tex#1": {
+  "manuscript/chapters/ch03_dataset_preparation/sec06_earth_fault_subset.tex#1": {
     "status": "DECISION_RECORDED",
     "decision": "Defer shortening OZZ and figure size/placement to whole-thesis proofreading as explicitly requested; scientific block unchanged.",
     "display": "учтено 09.10; отложено до общей вычитки",
     "text_sha256": "3e89321e1c476f03761044870bfac9d01ec6a0a1ff218a7aa442ba976dfb05bf"
   },
-  "manuscript/chapters/ch03_dataset_preparation/sec10_earth_fault_subset.tex#2": {
+  "manuscript/chapters/ch03_dataset_preparation/sec06_earth_fault_subset.tex#2": {
     "status": "DECISION_RECORDED",
     "decision": "Internal versions moved out of scientific prose; author note retained.",
     "display": "учтено и исправлено 09.10; сохранено в исходнике",
     "text_sha256": "95f377486c35c53a6f4e3139ca51265d4e017ba12ffbffe46e88952d75367d59"
   },
-  "manuscript/chapters/ch03_dataset_preparation/sec10_earth_fault_subset.tex#3": {
+  "manuscript/chapters/ch03_dataset_preparation/sec06_earth_fault_subset.tex#3": {
     "status": "DECISION_RECORDED",
     "decision": "Own research stated directly; general rule recorded in AGENTS/START_PROMPT.",
     "display": "учтено и исправлено 09.10; сохранено в исходнике",
     "text_sha256": "c99d8aa72bee46e973c082064c72f0e524d51bd505533831b2660306a4c4e9bd"
   },
-  "manuscript/chapters/ch03_dataset_preparation/sec10_earth_fault_subset.tex#4": {
+  "manuscript/chapters/ch03_dataset_preparation/sec06_earth_fault_subset.tex#4": {
     "status": "DECISION_RECORDED",
     "decision": "Current 1855 unique reviewed records used; old candidate counts retained internally; accepted-only table avoids mixing stages.",
     "display": "учтено и исправлено 09.10; сохранено в исходнике",
     "text_sha256": "a5752b6b77d5ced334b107ccede37d58b78ee2bfffe5494bd5e44f2e4d4fa1bc"
   },
-  "manuscript/chapters/ch03_dataset_preparation/sec10_earth_fault_subset.tex#5": {
+  "manuscript/chapters/ch03_dataset_preparation/sec06_earth_fault_subset.tex#5": {
     "status": "DECISION_RECORDED",
     "decision": "Removed editorial wording about rebuilding figures.",
     "display": "учтено и исправлено 09.10; сохранено в исходнике",
     "text_sha256": "0174b443abf8d82ac883f48b37616b0e1fdc7c58e6f03c0273cbb4583947c698"
   },
-  "manuscript/chapters/ch03_dataset_preparation/sec10_earth_fault_subset.tex#6": {
+  "manuscript/chapters/ch03_dataset_preparation/sec06_earth_fault_subset.tex#6": {
     "status": "DECISION_RECORDED",
     "decision": "Old notebook CDF correct; missing interval calculation identified; shared scalar statistics used in notebook and audit.",
     "display": "учтено и исправлено 09.10; сохранено в исходнике",

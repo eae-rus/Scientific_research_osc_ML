@@ -84,7 +84,7 @@ def main():
              ROOT/'planning/integration/rewrite_proposals/ch05.md',
              ROOT/'planning/handoffs/D00.md', ROOT/'planning/questions.md',
              ROOT/'planning/sources/PDR-05/limitations_and_comments.md',
-             ROOT/'manuscript/chapters/ch03_dataset_preparation/sec10_earth_fault_subset.tex',
+             ROOT/'manuscript/chapters/ch03_dataset_preparation/sec06_earth_fault_subset.tex',
              *sorted((ROOT/'manuscript/chapters/ch04_statistical_analysis').glob('*.tex')),
              ROOT/'manuscript/chapters/ch05_ml_adaptive_algorithms/chapter.tex',
              *sorted((ROOT/'manuscript/chapters/ch05_ml_adaptive_algorithms').glob('sec*.tex'))]
