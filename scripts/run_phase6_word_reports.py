@@ -12,6 +12,7 @@ sys.path.insert(0, str(PROJECT))
 from osc_tools.corpus.word_reports import (  # noqa: E402
     add_case_summary, corpus_output, print_case_summary, run_word_reports,
 )
+from osc_tools.corpus.word_report_log import report_statistics  # noqa: E402
 
 
 EXAMPLE_ROOT = PROJECT / "Вордовские файлы, примеры"
@@ -38,8 +39,17 @@ if __name__ == "__main__":
                      help="Показать сводку из готового реестра без повторного обхода.")
     mode.add_argument("--resume", action="store_true", help="Продолжить разбор по сохранённому реестру.")
     mode.add_argument("--stop", action="store_true", help="Попросить прогон остановиться после текущего документа.")
+    mode.add_argument("--stats", nargs="?", const="", metavar="CORPUS_DIRECTORY",
+                      help="Вывести статистику запусков в JSON без вызова Qwen.")
     args = cli.parse_args()
     output = corpus_output(SOURCE_ROOT, OUTPUT_ROOT)
+    if args.stats is not None:
+        if args.stats:
+            output = Path(args.stats)
+        if not (output / "inventory.json").is_file() and not (output / "runs").is_dir():
+            cli.error(f"Реестр и каталог прогонов не найдены в {output}.")
+        print(json.dumps(report_statistics(output, INDUSTRY_PROJECT, INDUSTRY_PYTHON), ensure_ascii=False, indent=2))
+        raise SystemExit(0)
     if args.stop:
         if not output.is_dir():
             cli.error(f"Каталог прогона ещё не создан: {output}")
@@ -61,10 +71,6 @@ if __name__ == "__main__":
     if resume_inventory:
         if not RUN_QWEN:
             cli.error("Для продолжения разбора установи RUN_QWEN = True.")
-        if not (output / "inventory.json").is_file():
-            cli.error(f"Реестр ещё не сохранён: {output / 'inventory.json'}. "
-                      "Для нового обхода установи RESUME_FROM_INVENTORY = False и запусти без --resume.")
-        print(f"Продолжение по сохранённому реестру {output / 'inventory.json'}", flush=True)
 
     seed = (
         PROJECT / "docs/phase_discription/phase_6/case_registry.json"

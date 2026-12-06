@@ -16,6 +16,7 @@ from .case_inventory import sha256
 from .document_reading import read_doc, read_docx
 from .in_place import discover_case_sources
 from .industry_reports import call_industry
+from .word_report_log import ReportSession
 
 
 WORD_EXTENSIONS = {".doc", ".docx"}
@@ -107,10 +108,11 @@ def _corpus_lock(path):
         yield
 
 
-def _progress(label, done, total):
+def _progress(label, done, total, *, position=None):
     width = 24
     filled = width * done // max(total, 1)
-    if sys.stdout.isatty() or done == total or done == 1 or done % 25 == 0:
+    tick = done if position is None else position
+    if sys.stdout.isatty() or done == total or tick == 1 or tick % 25 == 0:
         bar = "#" * filled + "-" * (width - filled)
         print(f"\r{label} [{bar}] {done}/{total}", end="\n" if done == total or not sys.stdout.isatty() else "", flush=True)
 
@@ -165,6 +167,7 @@ def _inspect(path, override, project, python, work):
 
 
 def _scan(source, output, years, seed_registry, overrides, project, python):
+    started = monotonic()
     inventory_path = output / "inventory.json"
     seed = inventory_path if inventory_path.is_file() else seed_registry
     registry = _load(seed)["case_registry"] if seed else {}
@@ -193,9 +196,20 @@ def _scan(source, output, years, seed_registry, overrides, project, python):
             })
     work = output / "work"
     work.mkdir(exist_ok=True)
+    scan_by_format = {}
     for index, row in enumerate(documents, 1):
         relative = row["path"]
-        row.update(_inspect(source / relative, overrides.get(relative), project, python, work))
+        path = source / relative
+        document_started = monotonic()
+        row.update(_inspect(path, overrides.get(relative), project, python, work))
+        stats = scan_by_format.setdefault(path.suffix.lower(), Counter())
+        stats["documents"] += 1
+        stats["inspected_pages"] += row.get("inspected_pages", 0)
+        try:
+            stats["source_bytes"] += path.stat().st_size
+        except OSError:
+            stats["missing_size"] += 1
+        stats["seconds"] += monotonic() - document_started
         _progress("Отбор Word и PDF", index, len(documents))
     by_case = Counter((row["case_id"], row["document_id"].split("-", 1)[0])
                       for row in documents if row["decision"] != "skipped")
@@ -205,6 +219,7 @@ def _scan(source, output, years, seed_registry, overrides, project, python):
     inventory = {
         "source_root": str(source), "years": list(years), "case_registry": registry,
         "cases": cases, "documents": documents, "counts": dict(Counter(d["decision"] for d in documents)),
+        "scan_statistics": {"elapsed_seconds": round(monotonic() - started, 3), "by_format": scan_by_format},
     }
     add_case_summary(inventory)
     write_json(inventory_path, inventory)
@@ -222,7 +237,7 @@ def _save_batch_json(path, value):
         raise BatchWriteError(f"Не удалось сохранить результат в {path}: {exc}") from exc
 
 
-def _batch(source, output, inventory, project, python, review_limit, report_limit=None):
+def _batch(source, output, inventory, project, python, review_limit, report_limit=None, *, inventory_seconds=None):
     probe = call_industry(project, python, "probe")
     if "error" in probe:
         raise RuntimeError(probe["error"])
@@ -280,6 +295,31 @@ def _batch(source, output, inventory, project, python, review_limit, report_limi
     manifest_path = run / "run.json"
     checkpoint_path = run / "checkpoint.json"
     checkpoint_retry_at = 0.0
+    legacy_checkpoint = _load(checkpoint_path) if checkpoint_path.is_file() else None
+    if legacy_checkpoint and legacy_checkpoint.get("session_id"):
+        legacy_checkpoint = None
+    session = ReportSession(run / "sessions")
+
+    def log_session(event, **fields):
+        try:
+            session.log(event, **fields)
+        except OSError as exc:
+            raise BatchWriteError(f"Не удалось сохранить журнал {session.path}: {exc}") from exc
+
+    def request(action, **payload):
+        started = monotonic()
+        document_id = payload["document_id"]
+        log_session("request_start", document_id=document_id, action=action)
+        previous = os.environ.get("PGIA_RUN_ID")
+        os.environ["PGIA_RUN_ID"] = session.session_id
+        try:
+            return call_industry(project, python, action, **payload)
+        finally:
+            if previous is None:
+                os.environ.pop("PGIA_RUN_ID", None)
+            else:
+                os.environ["PGIA_RUN_ID"] = previous
+            worker_seconds[action] = round(monotonic() - started, 3)
 
     def save_checkpoint(status):
         nonlocal checkpoint_retry_at
@@ -291,6 +331,9 @@ def _batch(source, output, inventory, project, python, review_limit, report_limi
                 "not_reached": len(documents) - len(outcomes),
                 "current_or_last": outcomes[-1] if outcomes else None,
                 "review_calls": review_calls, "parse_requests": parse_requests,
+                "resolved_documents": sum(outcome_counts[key] for key in ("parsed", "reused", "other")),
+                "ready_reports": outcome_counts["parsed"] + outcome_counts["reused"],
+                "session_id": session.session_id,
             })
         except BatchWriteError as exc:
             if not is_windows_file_access_error(exc.__cause__):
@@ -301,7 +344,10 @@ def _batch(source, output, inventory, project, python, review_limit, report_limi
         else:
             checkpoint_retry_at = 0.0
 
-    _save_batch_json(manifest_path, {**metadata, "status": "in_progress"})
+    log_session("start", parser_revision=fingerprint, model=probe["model"],
+                documents=len(documents), inventory_seconds=inventory_seconds,
+                legacy_checkpoint=legacy_checkpoint)
+    _save_batch_json(manifest_path, {**metadata, "status": "in_progress", "session_id": session.session_id})
     save_checkpoint("in_progress")
     completed = False
     try:
@@ -319,12 +365,17 @@ def _batch(source, output, inventory, project, python, review_limit, report_limi
                 if ready and index == len(ready):
                     _progress("Проверка сохранённых результатов", index, index)
                     print(f"Готовых отчётов из кэша {outcome_counts['reused']}.", flush=True)
-                _progress("Разбор отчётов и уточнение роли", index, len(documents))
+                resolved = sum(outcome_counts[key] for key in ("parsed", "reused", "other"))
+                _progress(f"Разбор и отбор (позиция {index}, решено)", resolved, len(documents), position=index)
             path = source / row["path"]
             document_id = row["document_id"]
             outcome = {"document_id": document_id, "status": "in_progress"}
             outcomes.append(outcome)
+            document_started = monotonic()
+            source_bytes = None
+            worker_seconds = {}
             try:
+                source_bytes = path.stat().st_size
                 if sha256(path) != row["sha256"]:
                     raise ValueError("Документ изменился после локального отбора")
                 cached = cached_record(row)
@@ -339,8 +390,8 @@ def _batch(source, output, inventory, project, python, review_limit, report_limi
                     else:
                         review_calls += 1
                         save_checkpoint("in_progress")
-                        response = call_industry(
-                            project, python, "classify", document_id=document_id,
+                        response = request(
+                            "classify", document_id=document_id,
                             name=path.name, preview=row["preview"],
                         )
                     if "error" not in response:
@@ -364,8 +415,8 @@ def _batch(source, output, inventory, project, python, review_limit, report_limi
                     parse_requests += 1
                     save_checkpoint("in_progress")
                 response = (
-                    {"record": _load(cached)} if reused else call_industry(
-                        project, python, "parse", document_id=document_id, path=str(path), work_dir=str(work),
+                    {"record": _load(cached)} if reused else request(
+                        "parse", document_id=document_id, path=str(path), work_dir=str(work),
                     )
                 )
                 if "error" in response:
@@ -395,23 +446,30 @@ def _batch(source, output, inventory, project, python, review_limit, report_limi
                 outcome.update(status="error", error=f"{type(exc).__name__}: {exc}")
             finally:
                 outcome_counts[outcome["status"]] += 1
+                log_session("document", **outcome, case_id=row.get("case_id"), path=row["path"],
+                            format=path.suffix.lower(), sha256=row["sha256"], source_bytes=source_bytes,
+                            document_seconds=round(monotonic() - document_started, 3),
+                            worker_seconds=worker_seconds)
                 if outcome["status"] != "write_error":
                     save_checkpoint("in_progress")
         if len(outcomes) == len(documents):
-            label = "Проверка сохранённых результатов" if len(ready) == len(documents) else "Разбор отчётов и уточнение роли"
-            _progress(label, len(outcomes), len(documents))
             completed = all(row["status"] in ("parsed", "reused", "other") for row in outcomes)
+            resolved = sum(outcome_counts[key] for key in ("parsed", "reused", "other"))
+            if len(ready) == len(documents):
+                _progress("Проверка сохранённых результатов", len(outcomes), len(documents))
+            print(f"Решено {resolved}/{len(documents)}. Готовых отчётов {outcome_counts['parsed'] + outcome_counts['reused']}.")
     finally:
         outcome_counts = Counter(row["status"] for row in outcomes)
         counts = dict(outcome_counts)
         status = "complete" if completed else "incomplete"
         _save_batch_json(manifest_path, {
-            **metadata, "status": status, "stop_reason": stop_reason,
+            **metadata, "status": status, "stop_reason": stop_reason, "session_id": session.session_id,
             "outcomes": outcomes, "counts": counts,
             "review_calls": review_calls, "parse_requests": parse_requests,
             "not_reached": len(documents) - len(outcomes),
         })
         save_checkpoint(status)
+        log_session("finish", status=status, stop_reason=stop_reason, counts=counts)
     print(f"\nРазбор {json.dumps(counts, ensure_ascii=False)}\nРезультаты {run}")
     if stopped_by_api:
         raise RuntimeError(f"Разбор остановлен из-за ответа API. Подробности в {manifest_path}")
@@ -434,17 +492,24 @@ def run_word_reports(
     if any(value not in ("report", "other") for value in overrides.values()):
         raise ValueError("Допустимые ручные решения — report и other")
     output = corpus_output(source, private_output)
+    saved_inventory = output / "inventory.json"
+    if resume_inventory:
+        if not saved_inventory.is_file():
+            raise FileNotFoundError(f"Реестр для продолжения не найден: {saved_inventory}")
+        print(f"Продолжение по сохранённому реестру {saved_inventory}", flush=True)
     output.mkdir(parents=True, exist_ok=True)
     with _corpus_lock(output / ".lock"):
+        inventory_started = monotonic()
         if resume_inventory:
-            inventory = _load(output / "inventory.json")
+            inventory = _load(saved_inventory)
             if Path(inventory["source_root"]).resolve() != source or set(inventory["years"]) != set(years):
                 raise ValueError("Годы или корень изменились. Запусти обычный обход для нового реестра.")
         else:
             inventory = _scan(source, output, years, seed_registry, overrides, industry_project, industry_python)
+        inventory_seconds = round(monotonic() - inventory_started, 3)
         print(f"Отбор {json.dumps(inventory['counts'], ensure_ascii=False)}\nРеестр {output / 'inventory.json'}")
         print_case_summary(add_case_summary(inventory))
         if run_qwen and any(d["decision"] in ("report", "review") for d in inventory["documents"]):
             _batch(source, output, inventory, industry_project.resolve(), industry_python.resolve(),
-                   review_limit, report_limit)
+                   review_limit, report_limit, inventory_seconds=inventory_seconds)
     return output
