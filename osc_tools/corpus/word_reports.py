@@ -289,7 +289,7 @@ def _batch(source, output, inventory, project, python, review_limit, report_limi
     stop_reason = None
     stop_marker = output / "STOP"
     metadata = {
-        "model": probe["model"], "parser_revision": fingerprint, "system": "tool_assisted",
+        "model": probe["model"], "parser_revision": fingerprint, "system": probe.get("parse_system", "tool_assisted"),
         "documents": documents,
     }
     manifest_path = run / "run.json"

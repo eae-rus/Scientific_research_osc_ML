@@ -60,6 +60,7 @@ def _process(project, action, job):
     from parsing.extract import DocumentChunk, extract_document, prepare_chunks
     from utils import validate
 
+    parse_system = "v2" if (project / "parsing" / "v2.py").is_file() else "tool_assisted"
     if action == "probe":
         paths = [
             "llm.py", "logs/trace.py", "guardrails.py", "tools.py", "utils.py", "uv.lock",
@@ -76,7 +77,7 @@ def _process(project, action, job):
         endpoint = os.environ.get("QWEN_ENDPOINT", "")
         revision.update((sys.version + DEFAULT_MODEL + endpoint).encode())
         return {
-            "model": DEFAULT_MODEL, "revision": revision.hexdigest(),
+            "model": DEFAULT_MODEL, "revision": revision.hexdigest(), "parse_system": parse_system,
             "configured": bool(endpoint and os.environ.get("QWEN_API_KEY")),
         }
 
@@ -97,7 +98,7 @@ def _process(project, action, job):
 
     if action not in ("parse", "baseline"):
         raise ValueError(f"Неизвестная операция {action}")
-    system = "tool_assisted" if action == "parse" else "baseline"
+    system = parse_system if action == "parse" else "baseline"
     path = Path(job["path"])
     used_legacy_reader = False
     extraction_warnings = []
