@@ -384,7 +384,7 @@ def _batch(source, output, inventory, project, python, review_limit, report_limi
                     decision_path = cached_decision(row)
                     if decision_path.exists():
                         response = _load(decision_path)
-                    elif review_calls >= review_limit:
+                    elif review_limit is not None and review_calls >= review_limit:
                         outcome["status"] = "review_limit"
                         continue
                     else:
@@ -485,7 +485,7 @@ def run_word_reports(
     if not source.is_dir() or private_output.resolve().is_relative_to(source):
         raise ValueError("SOURCE_ROOT должен быть папкой архива вне каталога записи результатов")
     overrides = overrides or {}
-    if review_limit < 0:
+    if review_limit is not None and review_limit < 0:
         raise ValueError("Лимит коротких запросов должен быть неотрицательным")
     if report_limit is not None and report_limit < 1:
         raise ValueError("Лимит разбора отчётов должен быть положительным")
