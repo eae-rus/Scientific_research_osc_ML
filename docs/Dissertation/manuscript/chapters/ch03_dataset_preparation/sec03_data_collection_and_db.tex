@@ -59,17 +59,21 @@
 \texttt{.dfr}~--- НПП «ЭКРА» и др.), для которых на этапе первичного сбора была
 реализована программная поддержка чтения и конвертации.\par\vspace{0.2cm}
 
+% Осциллограммы секций размещены слева и справа.
+\iffalse
 (Примечание автора: Расположить бы эти рисунки вместе, то есть в 2 столбца, будут нормально смотреться,
 я думаю, а то много места занимают.)
+\fi
 
 % DISS-005-TAB-073, DISS-005-TAB-074 (Рисунок 3.2)
 \begin{figure}[htbp]
     \centering
-    \includegraphics[width=0.76\textwidth]{figures/ch03/bavr_operation_oscillogram_a.jpeg}\par
-    \vspace{2pt}{\small а) Секция 1}\par\vspace{8pt}
-    \includegraphics[width=0.76\textwidth]{figures/ch03/bavr_operation_oscillogram_b.jpeg}\par
-    \vspace{2pt}{\small б) Секция 2}\par\vspace{6pt}
-    \caption{Пример осциллограммы срабатывания комплекса БАВР на двухсекционной подстанции (в нижнем канале отображена экспертная разметка режима)}
+  \begin{tabular}{@{}c@{\hspace{0.02\linewidth}}c@{}}
+    \figurepanel{0.49\linewidth}{figures/ch03/bavr_operation_oscillogram_a.jpeg} &
+    \figurepanel{0.49\linewidth}{figures/ch03/bavr_operation_oscillogram_b.jpeg} \\[1mm]
+    {\small а) Секция 1} & {\small б) Секция 2}
+  \end{tabular}
+  \caption{Пример осциллограммы срабатывания комплекса БАВР на двухсекционной подстанции (в нижнем канале отображена экспертная разметка режима)}
     \label{fig:ch3_bavr_operation_example}
 \end{figure}
 

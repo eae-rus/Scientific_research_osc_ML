@@ -291,16 +291,11 @@
 % DISS-005-B0619 .. DISS-005-B0623 (DISS-005-FIG-029, FIG-030 / DISS-005-TAB-021)
 \begin{figure}[htbp]
     \centering
-    \begin{minipage}{0.48\textwidth}
-        \centering
-        \includegraphics[width=\textwidth]{figures/ch01/channel_1_fault_current.png}
-        \centerline{\small а)}
-    \end{minipage}\hfill
-    \begin{minipage}{0.48\textwidth}
-        \centering
-        \includegraphics[width=\textwidth]{figures/ch01/channel_1_fault_voltage.png}
-        \centerline{\small б)}
-    \end{minipage}
+    \begin{tabular}{@{}c@{\hspace{0.04\linewidth}}c@{}}
+      \figurepanel{0.48\linewidth}{figures/ch01/channel_1_fault_current.png} &
+      \figurepanel{0.48\linewidth}{figures/ch01/channel_1_fault_voltage.png} \\[1mm]
+      \small а) & \small б)
+    \end{tabular}
     \caption{Рисунок 4. Вектора токов и напряжений на этапе 1: а) реальные, б) модельные}
     \label{fig:ch1_img32_33}
 \end{figure}
@@ -308,16 +303,11 @@
 % DISS-005-B0625 .. DISS-005-B0629 (DISS-005-FIG-031, FIG-032 / DISS-005-TAB-022)
 \begin{figure}[htbp]
     \centering
-    \begin{minipage}{0.48\textwidth}
-        \centering
-        \includegraphics[width=\textwidth]{figures/ch01/channel_3_fault_current.png}
-        \centerline{\small а)}
-    \end{minipage}\hfill
-    \begin{minipage}{0.48\textwidth}
-        \centering
-        \includegraphics[width=\textwidth]{figures/ch01/channel_3_fault_voltage.png}
-        \centerline{\small б)}
-    \end{minipage}
+    \begin{tabular}{@{}c@{\hspace{0.04\linewidth}}c@{}}
+      \figurepanel{0.48\linewidth}{figures/ch01/channel_3_fault_current.png} &
+      \figurepanel{0.48\linewidth}{figures/ch01/channel_3_fault_voltage.png} \\[1mm]
+      \small а) & \small б)
+    \end{tabular}
     \caption{Рисунок 5. Вектора токов и напряжений на этапе 3: а) реальные, б) модельные}
     \label{fig:ch1_img34_35}
 \end{figure}
@@ -470,21 +460,12 @@ Etalon производства ООО «ТАВРИДА ЭЛЕКТРИК» \cite
 % DISS-005-B0662 .. DISS-005-B0668 (DISS-005-FIG-038, FIG-039, FIG-040 / DISS-005-TAB-026)
 \begin{figure}[htbp]
     \centering
-    \begin{minipage}{0.32\textwidth}
-        \centering
-        \includegraphics[width=\textwidth]{figures/ch01/nrc150_sensor.jpeg}
-        \centerline{\small а)}
-    \end{minipage}\hfill
-    \begin{minipage}{0.32\textwidth}
-        \centering
-        \includegraphics[width=\textwidth]{figures/ch01/nrc150_sensor_section.png}
-        \centerline{\small б)}
-    \end{minipage}\hfill
-    \begin{minipage}{0.32\textwidth}
-        \centering
-        \includegraphics[width=\textwidth]{figures/ch01/nrc150_and_etalon_installation.png}
-        \centerline{\small в)}
-    \end{minipage}
+    \begin{tabular}{@{}c@{\hspace{0.02\linewidth}}c@{\hspace{0.02\linewidth}}c@{}}
+      \figurepanel{0.32\linewidth}{figures/ch01/nrc150_sensor.jpeg} &
+      \figurepanel{0.32\linewidth}{figures/ch01/nrc150_sensor_section.png} &
+      \figurepanel{0.32\linewidth}{figures/ch01/nrc150_and_etalon_installation.png} \\[1mm]
+      \small а) & \small б) & \small в)
+    \end{tabular}
     \caption{Катушка Роговского «NRC-150»: а) внешний вид; б) установка в ячейке КРУ; в) применения КР в КРУ Etalon производства ООО «ТАВРИДА ЭЛЕКТРИК» (3)}
     \label{fig:ch1_img41_43}
 \end{figure}

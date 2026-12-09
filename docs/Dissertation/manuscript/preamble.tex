@@ -20,11 +20,31 @@
 
 % Графика и таблицы
 \usepackage{graphicx}
+
+% В строке панелей изображения центрируются по вертикали, подписи идут следующей строкой.
+\newcommand{\figurepanel}[3][1.00]{%
+  \raisebox{-.5\height}{%
+    \begin{minipage}[b]{#2}%
+      \centering\includegraphics[width=#1\linewidth]{#3}%
+    \end{minipage}%
+  }%
+}
 \usepackage{booktabs}
 \usepackage{tabularx}
 \usepackage{longtable}
 \usepackage{multirow}
 \usepackage{enumitem}
+
+% Ограничение ширины отдельных таблиц с сохранением обычного размера, если они помещаются.
+\newsavebox{\fittablebox}
+\newenvironment{fittable}{\begin{lrbox}{\fittablebox}}{%
+  \end{lrbox}%
+  \ifdim\wd\fittablebox>\linewidth
+    \resizebox{\linewidth}{!}{\usebox{\fittablebox}}%
+  \else
+    \usebox{\fittablebox}%
+  \fi
+}
 
 % Оформление правок и цвета
 \usepackage{ulem}

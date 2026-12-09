@@ -68,19 +68,11 @@
 % DISS-005-B0219 .. DISS-005-B0224 (Рисунок 1)
 \begin{figure}[htbp]
 \centering
-\begin{minipage}{0.48\textwidth}
-  \centering
-  \includegraphics[width=\linewidth]{figures/ch01/bavr_classic_scheme.png}
-  \par\vspace{1mm}
-  \textbf{а)}
-  \commentnote{DISS-005-C0008}{Евдаков Алексей}{Перевести на русский}
-\end{minipage}\hfill
-\begin{minipage}{0.48\textwidth}
-  \centering
-  \includegraphics[width=\linewidth]{figures/ch01/bavr_fast_scheme.png}
-  \par\vspace{1mm}
-  \textbf{б)}
-\end{minipage}
+\begin{tabular}{@{}c@{\hspace{0.04\linewidth}}c@{}}
+  \figurepanel{0.48\linewidth}{figures/ch01/bavr_classic_scheme.png} &
+  \figurepanel{0.48\linewidth}{figures/ch01/bavr_fast_scheme.png} \\[1mm]
+  \begin{minipage}[t]{0.48\linewidth}\centering \textbf{а)}   \commentnote{DISS-005-C0008}{Евдаков Алексей}{Перевести на русский}\end{minipage} & \textbf{б)}
+\end{tabular}
 \caption[Схемы а) подключения БАВР; б) логики срабатывания БАВР]{Схемы а) подключения БАВР; б) логики срабатывания БАВР\wordchoice{}{.}\wordrevnote{DISS-005-REV0001}{Евдаков Алексей}{2025-01-27}{вставка точки}}
 \label{fig:bavr_schemes}
 \end{figure}
