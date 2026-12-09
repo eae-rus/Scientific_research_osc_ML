@@ -2234,7 +2234,7 @@
     },
     {
       "id": "AA120",
-      "file": "docs/Dissertation/manuscript/chapters/ch04_statistical_analysis/chapter.tex",
+      "file": "docs/Dissertation/manuscript/chapters/ch04_statistical_analysis/sec00_research_scope.tex",
       "original_text": "(Примечание автора: Ожидаем ответ рецензента, от автора – норм, если замечания и будут, то локальные.)",
       "text_sha256": "bead0211d13e1e3a3d871b20af789417d63d4297bc8c712172ce358883b91cd0",
       "status": "RESOLVED_BY_AUTHOR",
@@ -2251,7 +2251,7 @@
     },
     {
       "id": "AA121",
-      "file": "docs/Dissertation/manuscript/chapters/ch04_statistical_analysis/chapter.tex",
+      "file": "docs/Dissertation/manuscript/chapters/ch04_statistical_analysis/sec00_research_scope.tex",
       "original_text": "(Примечание автора: Отсюда можешь сразу удалять комментарий и переносить его задачкой в введение или даже… Главу 1 о проблемах. Мол почему мы рассматриваем ОЗЗ вообще? А потому что он часто является предшественником двухфазного замыкания через землю после которого уже происходит срабатывание БАВР как раз. И повторюсь, можешь сразу закрывать коммент, не оставляй его для правок.)",
       "text_sha256": "687e0d714f3f3a46d9e65d7b4f4b379152b5bb23287c6955a168862a52eb4407",
       "status": "RESOLVED_BY_AUTHOR",
@@ -2268,7 +2268,7 @@
     },
     {
       "id": "AA122",
-      "file": "docs/Dissertation/manuscript/chapters/ch04_statistical_analysis/chapter.tex",
+      "file": "docs/Dissertation/manuscript/chapters/ch04_statistical_analysis/sec00_research_scope.tex",
       "original_text": "(Примечание автора: Да вообще удали уже этот план, он устарел, у тебя вполне хорошо написано само введение.)",
       "text_sha256": "d7dbb3b9aa908dbe9dc6d731eb07ff4846d77d9990e5f2581fd226e69d6bda8f",
       "status": "RESOLVED_BY_AUTHOR",
@@ -2520,7 +2520,7 @@
     },
     {
       "id": "AA135",
-      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/chapter.tex",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec00_modernization_approach.tex",
       "original_text": "(Примечание автора: Надо пояснить, что такое «неприменимость», и как-то очень заковыристо написано, надо проще изъяснить идею и не переусложнять текст. А то про какие-то единые базисы говорится, полярность каналов (а как проверяются? Не надо описывать, прост к тому, что закапываешься в дебри)… Так-то, сама применимость нужна, но прост здесь она как будто из воздуха взялась, без пояснения.)",
       "text_sha256": "5631d6d370c7fa7993572f46b6d53f9e1590d45e786a232e20886922c0584ed6",
       "status": "AUTHOR_ACCEPTED",
@@ -2542,7 +2542,7 @@
     },
     {
       "id": "AA136",
-      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/chapter.tex",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec00_modernization_approach.tex",
       "original_text": "(Примечание автора: И в введении как будто не хватает какой-то цели, а то вот эта массовая статистика, вроде бы нужна, но с чего вдруг ты о ней заговорила?.)",
       "text_sha256": "38d697b7ecdc0c66d6374cd299cba107dbfc2d3b2c54f52d4107ebd63937af07",
       "status": "AUTHOR_ACCEPTED",
@@ -2564,7 +2564,7 @@
     },
     {
       "id": "AA137",
-      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/chapter.tex",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec00_modernization_approach.tex",
       "original_text": "(Примечание автора: Напиши поподробнее описание того, как поменять картинку.)",
       "text_sha256": "e6e93411241775a68c74ce1d461a182bb77bf5f272abaf81097d4c5b26c0eab4",
       "status": "DECISION_RECORDED",
@@ -2581,7 +2581,7 @@
     },
     {
       "id": "AA138",
-      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/chapter.tex",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec00_modernization_approach.tex",
       "original_text": "(Примечание автора: Не пиши «поляризация» - не понятно, что это значит и исправь в других местах. Наверное ты про угол относительно которого идёт расчёт, ну тогда и пиши так, ну максимум \"базисный угол\")",
       "text_sha256": "16669d83d7b2c43916d2672dbfa9bc4d58134057ed4b07126cc5b753813d535b",
       "status": "AUTHOR_ACCEPTED",
@@ -2603,7 +2603,7 @@
     },
     {
       "id": "AA139",
-      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/chapter.tex",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec00_modernization_approach.tex",
       "original_text": "(Примечание автора: Настройка под энергообъект? У меня это вообще не делается же. Не надо писать об этом, максимум – где-то ближе к выводам о возможных улучшениях)",
       "text_sha256": "ff4493a0cd98cfe6673757926af4075d72126689fc665207698b1114eb8a4f7c",
       "status": "AUTHOR_ACCEPTED",
@@ -2625,7 +2625,7 @@
     },
     {
       "id": "AA140",
-      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/chapter.tex",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec00_modernization_approach.tex",
       "original_text": "(Примечание автора: В общем по всему разделу, быть может тут даже не нужны главы как таковые, прост написать цельный текст, чтобы было понятно, с чего вдруг такие вопросы берутся.)",
       "text_sha256": "0b0c06223abbbb0a467049650c4182c1169cd2da61a6324d41271db5267666e8",
       "status": "AUTHOR_ACCEPTED",
@@ -3644,7 +3644,7 @@
     },
     {
       "id": "AA189",
-      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec10_adaptation_and_conclusions.tex",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec11_conclusions.tex",
       "original_text": "(Примечание автора: А чего выводы в этой главе?)",
       "text_sha256": "21255324925629594c343dee9f1bd722dc10a70d8bc1e1ef5faec12d87064d62",
       "status": "REVIEWED",
@@ -3657,7 +3657,7 @@
     },
     {
       "id": "AA190",
-      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec10_adaptation_and_conclusions.tex",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec11_conclusions.tex",
       "original_text": "(Примечание автора: А как же идея о том, что мы разрабатывает единую методику для изучения любого органа РЗА, который может заявляться как адаптивный, да и не обяазетльно. Тут методика анализа больших данных, какие-то части могут быть использованы и для более узких органов под конкретные случаи, прост будет более узкая зона генерации данных, а не все случаи из базы данных. Те же органы детекции ОЗЗ. А РНМ - локальный случай, который да, очень важен, но всё же наш взгляд чуть шире, хоть все метрики потом и про РНМ.)",
       "text_sha256": "61dffa1bd6839bb7fef7ec7661612f48256034bc16777b1bde45e7230f58fbfd",
       "status": "REVIEWED",
@@ -3670,7 +3670,7 @@
     },
     {
       "id": "AA191",
-      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec10_adaptation_and_conclusions.tex",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec11_conclusions.tex",
       "original_text": "(Примечание автора: НУ и выводы потом надо будет проверить, прост пометка для себя же.)",
       "text_sha256": "9f039a06b4bd3b0034bfbdfe74803f2449a79c419fddcb95bcad93901606f385",
       "status": "REVIEWED",

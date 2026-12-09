@@ -925,7 +925,7 @@
     "author_acceptance": "accepted",
     "suppress_in_review": true
   },
-  "manuscript/chapters/ch04_statistical_analysis/sec05_physical_validation.tex#1": {
+  "manuscript/chapters/ch04_statistical_analysis/sec05_physical_validation.tex#2": {
     "text_sha256": "d03851b73eff0682fa18b96da60414391208d6ab5e32eff5e96886d5b4c23bea",
     "status": "RESOLVED_BY_AUTHOR",
     "author_acceptance": "accepted",
@@ -936,7 +936,7 @@
     "display": "решение автора исполнено 30.10; история сохранена",
     "response_ru": "Согласие автора сохранено. Независимая вычитка рецензента ещё предстоит."
   },
-  "manuscript/chapters/ch04_statistical_analysis/sec05_physical_validation.tex#2": {
+  "manuscript/chapters/ch04_statistical_analysis/sec05_physical_validation.tex#3": {
     "text_sha256": "9426a612befa8edf7ae2668ebf710f2f4f8f2c26975a28469c989cda862ce246",
     "status": "AUTHOR_ACCEPTED",
     "decision": "Latest direct user message approves keeping the real trained curves; origin independently verified.",
@@ -947,7 +947,7 @@
     "author_acceptance": "accepted",
     "suppress_in_review": true
   },
-  "manuscript/chapters/ch04_statistical_analysis/sec06_event_examples.tex#1": {
+  "manuscript/chapters/ch04_statistical_analysis/sec06_event_examples.tex#2": {
     "text_sha256": "ed3f0e381a9337a9ea4504ff017425ae0a052bfc9315d27540415c285a4de28b",
     "status": "RESOLVED_BY_AUTHOR",
     "decision": "D04-010 scoped implementation; author acceptance pending.",
@@ -958,7 +958,7 @@
     "author_acceptance": "accepted",
     "suppress_in_review": true
   },
-  "manuscript/chapters/ch04_statistical_analysis/sec06_event_examples.tex#2": {
+  "manuscript/chapters/ch04_statistical_analysis/sec06_event_examples.tex#4": {
     "text_sha256": "9a66d6820ce27cb39793d37da2e9a41d2b2e7583726c3f2969abc70462770503",
     "status": "RESOLVED_BY_AUTHOR",
     "author_acceptance": "accepted",
@@ -969,7 +969,7 @@
     "decision": "D04-013, reviewed 2026-10-29",
     "display": "закрыто автором 30.10; история сохранена"
   },
-  "manuscript/chapters/ch04_statistical_analysis/sec07_ozz_validation.tex#1": {
+  "manuscript/chapters/ch04_statistical_analysis/sec07_ozz_validation.tex#5": {
     "text_sha256": "69601007f851e656dd6189e5623bb7cc91e9c2473a1d3d643a180c12978e6b66",
     "status": "RESOLVED_BY_AUTHOR",
     "decision": "D04-010 scoped implementation; author acceptance pending.",
@@ -980,7 +980,7 @@
     "author_acceptance": "accepted",
     "suppress_in_review": true
   },
-  "manuscript/chapters/ch04_statistical_analysis/sec08_input_sensitivity.tex#1": {
+  "manuscript/chapters/ch04_statistical_analysis/sec08_input_sensitivity.tex#3": {
     "text_sha256": "69601007f851e656dd6189e5623bb7cc91e9c2473a1d3d643a180c12978e6b66",
     "status": "RESOLVED_BY_AUTHOR",
     "decision": "D04-010 scoped implementation; author acceptance pending.",
@@ -1097,7 +1097,7 @@
     "decision": "D04-013, reviewed 2026-10-29",
     "display": "закрыто автором 30.10; история сохранена"
   },
-  "manuscript/chapters/ch04_statistical_analysis/sec06_event_examples.tex#3": {
+  "manuscript/chapters/ch04_statistical_analysis/sec06_event_examples.tex#5": {
     "text_sha256": "436b4da9ab9f25a62bfe9f91f468fbb19eeb6e032dd3c811a95432a3e7b4a517",
     "status": "RESOLVED_BY_AUTHOR",
     "author_acceptance": "accepted",
@@ -1106,7 +1106,7 @@
     "response_ru": "Явное закрытие автора сохранено в истории.",
     "display": "закрыто автором 29.10; история сохранена"
   },
-  "manuscript/chapters/ch04_statistical_analysis/sec06_event_examples.tex#4": {
+  "manuscript/chapters/ch04_statistical_analysis/sec06_event_examples.tex#6": {
     "text_sha256": "466e133d4e1a881ac0dd4ff7797cee82788c7732a72c29d7332e7de79cf1854a",
     "status": "RESOLVED_BY_AUTHOR",
     "decision": "D04-010 scoped implementation; author acceptance pending.",
@@ -1117,7 +1117,7 @@
     "author_acceptance": "accepted",
     "suppress_in_review": true
   },
-  "manuscript/chapters/ch04_statistical_analysis/sec06_event_examples.tex#5": {
+  "manuscript/chapters/ch04_statistical_analysis/sec06_event_examples.tex#7": {
     "text_sha256": "ff6e8f438a548a1d3a2bdc3952f8d56affa4c46094051819fd80ec7ff27991c7",
     "status": "RESOLVED_BY_AUTHOR",
     "author_acceptance": "accepted",
@@ -1128,7 +1128,7 @@
     "decision": "D04-013, reviewed 2026-10-29",
     "display": "закрыто автором 30.10; история сохранена"
   },
-  "manuscript/chapters/ch04_statistical_analysis/sec07_ozz_validation.tex#2": {
+  "manuscript/chapters/ch04_statistical_analysis/sec07_ozz_validation.tex#6": {
     "text_sha256": "512fdb63031fdb9ea9d6ca226ff5c0a047b0e2ba37f915b9324a9a6c5809d94c",
     "status": "RESOLVED_BY_REVIEWER",
     "author_acceptance": "pending",
@@ -1140,7 +1140,7 @@
     "display": "закрыто 01.11; история сохранена",
     "reviewer_acceptance": "accepted"
   },
-  "manuscript/chapters/ch04_statistical_analysis/sec07_ozz_validation.tex#3": {
+  "manuscript/chapters/ch04_statistical_analysis/sec07_ozz_validation.tex#7": {
     "text_sha256": "ae4bc1f0475db908a1b96e98cd5561dac8bd78ba104e067258b372c3f0d9bcff",
     "status": "RESOLVED_BY_AUTHOR",
     "author_acceptance": "accepted",
@@ -1151,7 +1151,7 @@
     "decision": "D04-013, reviewed 2026-10-29",
     "display": "закрыто автором 30.10; история сохранена"
   },
-  "manuscript/chapters/ch04_statistical_analysis/sec07_ozz_validation.tex#4": {
+  "manuscript/chapters/ch04_statistical_analysis/sec07_ozz_validation.tex#8": {
     "text_sha256": "ebd2f731346dbb4b87962859064ac541ec9b60f5b9f6ae955dbbdad64515db19",
     "status": "RESOLVED_BY_AUTHOR",
     "author_acceptance": "accepted",
@@ -1160,7 +1160,7 @@
     "response_ru": "Явное закрытие автора сохранено в истории.",
     "display": "закрыто автором 29.10; история сохранена"
   },
-  "manuscript/chapters/ch04_statistical_analysis/sec07_ozz_validation.tex#5": {
+  "manuscript/chapters/ch04_statistical_analysis/sec07_ozz_validation.tex#9": {
     "text_sha256": "a950423162ffa048e7066d1be5e8263f88f44672419a72e99651f381ebbb08d6",
     "status": "RESOLVED_BY_REVIEWER",
     "author_acceptance": "pending",
@@ -1207,7 +1207,7 @@
     "display": "закрыто 01.11; история сохранена",
     "reviewer_acceptance": "accepted"
   },
-  "manuscript/chapters/ch04_statistical_analysis/chapter.tex#1": {
+  "manuscript/chapters/ch04_statistical_analysis/sec00_research_scope.tex#2": {
     "text_sha256": "bead0211d13e1e3a3d871b20af789417d63d4297bc8c712172ce358883b91cd0",
     "status": "RESOLVED_BY_AUTHOR",
     "author_acceptance": "accepted",
@@ -1218,7 +1218,7 @@
     "display": "решение автора исполнено 30.10; история сохранена",
     "response_ru": "Согласие автора сохранено. Независимая вычитка рецензента ещё предстоит."
   },
-  "manuscript/chapters/ch04_statistical_analysis/chapter.tex#2": {
+  "manuscript/chapters/ch04_statistical_analysis/sec00_research_scope.tex#3": {
     "text_sha256": "687e0d714f3f3a46d9e65d7b4f4b379152b5bb23287c6955a168862a52eb4407",
     "status": "RESOLVED_BY_AUTHOR",
     "author_acceptance": "accepted",
@@ -1229,7 +1229,7 @@
     "display": "решение автора исполнено 30.10; история сохранена",
     "response_ru": "Мотивация связи ОЗЗ с БАВР перенесена в D07-001 для введения или главы 1. Частота переходов требует подтверждённого источника."
   },
-  "manuscript/chapters/ch04_statistical_analysis/chapter.tex#3": {
+  "manuscript/chapters/ch04_statistical_analysis/sec00_research_scope.tex#4": {
     "text_sha256": "d7dbb3b9aa908dbe9dc6d731eb07ff4846d77d9990e5f2581fd226e69d6bda8f",
     "status": "RESOLVED_BY_AUTHOR",
     "author_acceptance": "accepted",
@@ -1469,7 +1469,7 @@
     "response_ru": "Явное закрытие автора сохранено в истории.",
     "display": "закрыто автором 29.10; история сохранена"
   },
-  "manuscript/chapters/ch04_statistical_analysis/sec05_physical_validation.tex#3": {
+  "manuscript/chapters/ch04_statistical_analysis/sec05_physical_validation.tex#4": {
     "text_sha256": "9053c80957b13d4d96168c5a86e315e0ce09c5c213eb66fd6bef8ecd13d4f362",
     "status": "RESOLVED_BY_REVIEWER",
     "decision": "D04-014, повторная вычитка 2026-11-01 по поручению автора",
@@ -1516,7 +1516,7 @@
     "response_ru": "Автор закрыл вопрос после своей редакции. Исправлены только опечатки и согласование слов; выбор входа не объявлен универсально доказанным.",
     "reviewer_acceptance": "accepted"
   },
-  "manuscript/chapters/ch04_statistical_analysis/sec10_conclusions.tex#4": {
+  "manuscript/chapters/ch04_statistical_analysis/sec10_conclusions.tex#6": {
     "text_sha256": "c71e30d9664f1b5226b744b5587db9448dc958697cddf3db607195d8a59b75d9",
     "status": "RESOLVED_BY_REVIEWER",
     "author_acceptance": "pending",
@@ -1528,7 +1528,7 @@
     "response_ru": "В выводах главы 4 отдельно сформулированы результат оконной оценки на моделировании и обнаружение подтверждённых ОЗЗ по реальным записям. Для обеих моделей приведены доли ложного обнаружения на сложной отрицательной группе.",
     "reviewer_acceptance": "accepted"
   },
-  "manuscript/chapters/ch04_statistical_analysis/sec10_conclusions.tex#5": {
+  "manuscript/chapters/ch04_statistical_analysis/sec10_conclusions.tex#7": {
     "text_sha256": "5309a5cc1eeaf414c1fc58a1b9662b5f6c8efa19ce030c3dbb63f6b596282435",
     "status": "RESOLVED_BY_AUTHOR",
     "author_acceptance": "accepted",
@@ -1540,7 +1540,7 @@
     "response_ru": "Автор явно закрыл вопрос; методика РЗА и пример РНМ для БАВР различены.",
     "reviewer_acceptance": "accepted"
   },
-  "manuscript/chapters/ch05_ml_adaptive_algorithms/chapter.tex#2": {
+  "manuscript/chapters/ch05_ml_adaptive_algorithms/sec00_modernization_approach.tex#2": {
     "text_sha256": "5631d6d370c7fa7993572f46b6d53f9e1590d45e786a232e20886922c0584ed6",
     "status": "AUTHOR_ACCEPTED",
     "implementation_status": "implemented",
@@ -1551,7 +1551,7 @@
     "decision": "D06-006: автор принял ответ или явно закрыл обсуждение 11.11.2026.",
     "display": "закрыто автором; сохранено в истории"
   },
-  "manuscript/chapters/ch05_ml_adaptive_algorithms/chapter.tex#3": {
+  "manuscript/chapters/ch05_ml_adaptive_algorithms/sec00_modernization_approach.tex#3": {
     "text_sha256": "38d697b7ecdc0c66d6374cd299cba107dbfc2d3b2c54f52d4107ebd63937af07",
     "status": "AUTHOR_ACCEPTED",
     "implementation_status": "implemented",
@@ -1562,7 +1562,7 @@
     "decision": "D06-006: автор принял ответ или явно закрыл обсуждение 11.11.2026.",
     "display": "закрыто автором; сохранено в истории"
   },
-  "manuscript/chapters/ch05_ml_adaptive_algorithms/chapter.tex#4": {
+  "manuscript/chapters/ch05_ml_adaptive_algorithms/sec00_modernization_approach.tex#4": {
     "text_sha256": "e6e93411241775a68c74ce1d461a182bb77bf5f272abaf81097d4c5b26c0eab4",
     "status": "DECISION_RECORDED",
     "implementation_status": "partial",
@@ -1573,7 +1573,7 @@
     "decision": "D06-006, per-note audit 2026-11-10",
     "display": "ответ проверен 10.11; состояние исполнения ниже"
   },
-  "manuscript/chapters/ch05_ml_adaptive_algorithms/chapter.tex#5": {
+  "manuscript/chapters/ch05_ml_adaptive_algorithms/sec00_modernization_approach.tex#5": {
     "text_sha256": "16669d83d7b2c43916d2672dbfa9bc4d58134057ed4b07126cc5b753813d535b",
     "status": "AUTHOR_ACCEPTED",
     "implementation_status": "implemented",
@@ -1584,7 +1584,7 @@
     "decision": "D06-006: автор принял ответ или явно закрыл обсуждение 11.11.2026.",
     "display": "закрыто автором; сохранено в истории"
   },
-  "manuscript/chapters/ch05_ml_adaptive_algorithms/chapter.tex#6": {
+  "manuscript/chapters/ch05_ml_adaptive_algorithms/sec00_modernization_approach.tex#6": {
     "text_sha256": "ff4493a0cd98cfe6673757926af4075d72126689fc665207698b1114eb8a4f7c",
     "status": "AUTHOR_ACCEPTED",
     "implementation_status": "implemented",
@@ -1595,7 +1595,7 @@
     "decision": "D06-006: автор принял ответ или явно закрыл обсуждение 11.11.2026.",
     "display": "закрыто автором; сохранено в истории"
   },
-  "manuscript/chapters/ch05_ml_adaptive_algorithms/chapter.tex#7": {
+  "manuscript/chapters/ch05_ml_adaptive_algorithms/sec00_modernization_approach.tex#7": {
     "text_sha256": "0b0c06223abbbb0a467049650c4182c1169cd2da61a6324d41271db5267666e8",
     "status": "AUTHOR_ACCEPTED",
     "implementation_status": "partial",
@@ -2142,7 +2142,7 @@
     "decision": "D06-006: автор принял ответ или явно закрыл обсуждение 11.11.2026.",
     "display": "закрыто автором; сохранено в истории"
   },
-  "manuscript/chapters/ch05_ml_adaptive_algorithms/sec10_adaptation_and_conclusions.tex#2": {
+  "manuscript/chapters/ch05_ml_adaptive_algorithms/sec11_conclusions.tex#2": {
     "text_sha256": "21255324925629594c343dee9f1bd722dc10a70d8bc1e1ef5faec12d87064d62",
     "status": "REVIEWED",
     "decision": "D06-006: новое замечание оставлено для вычитки.",
@@ -2150,7 +2150,7 @@
     "response_ru": "Это выводы по главе 5. Состав и формулировки оставлены на отдельную вычитку.",
     "section_label": "sec:ch05_conclusions"
   },
-  "manuscript/chapters/ch05_ml_adaptive_algorithms/sec10_adaptation_and_conclusions.tex#3": {
+  "manuscript/chapters/ch05_ml_adaptive_algorithms/sec11_conclusions.tex#3": {
     "text_sha256": "61dffa1bd6839bb7fef7ec7661612f48256034bc16777b1bde45e7230f58fbfd",
     "status": "REVIEWED",
     "decision": "D06-006: новое замечание оставлено для вычитки.",
@@ -2158,7 +2158,7 @@
     "response_ru": "Общий результат сформулирован первым в выводах главы 5. Следом приведена проверка на РНМ. Для детекции ОЗЗ обозначен собственный состав записей и эталонных состояний.",
     "section_label": "sec:ch05_conclusions"
   },
-  "manuscript/chapters/ch05_ml_adaptive_algorithms/sec10_adaptation_and_conclusions.tex#4": {
+  "manuscript/chapters/ch05_ml_adaptive_algorithms/sec11_conclusions.tex#4": {
     "text_sha256": "9f039a06b4bd3b0034bfbdfe74803f2449a79c419fddcb95bcad93901606f385",
     "status": "REVIEWED",
     "decision": "D06-006: новое замечание оставлено для вычитки.",
