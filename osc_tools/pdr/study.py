@@ -416,22 +416,20 @@ class PDRStudyLabelStore:
         offsets = shard["offsets"]
         start = int(offsets[local_index])
         stop = int(offsets[local_index + 1])
+        directions = shard["directions"][start:stop]
         if self.is_expert:
-            directions = shard["directions"][start:stop]
             margins = np.full(stop - start, np.nan, dtype=np.float32)
             confidences = np.ones(stop - start, dtype=np.float32)
             warmup = np.zeros(stop - start, dtype=bool)
-        else:
-            directions = shard["directions"][self.algorithm_index, start:stop]
-        if not self.is_expert and "all_margins" in shard:
-            margins = shard["all_margins"][self.algorithm_index, start:stop]
-            confidences = shard["all_confidences"][self.algorithm_index, start:stop]
-            warmup = shard["all_warmup"][self.algorithm_index, start:stop]
-        elif not self.is_expert and self.algorithm_id == self.manifest["teacher_algorithm_id"]:
+        elif "all_margins" in shard:
+            margins = shard["all_margins"][start:stop]
+            confidences = shard["all_confidences"][start:stop]
+            warmup = shard["all_warmup"][start:stop]
+        elif self.algorithm_id == self.manifest["teacher_algorithm_id"]:
             margins = shard["teacher_margin"][start:stop]
             confidences = shard["teacher_confidence"][start:stop]
             warmup = shard["teacher_warmup"][start:stop]
-        elif not self.is_expert:
+        else:
             margins = np.zeros(stop - start, dtype=np.float32)
             confidences = np.ones(stop - start, dtype=np.float32)
             warmup = directions == int(PDRDirection.UNLABELED)
@@ -465,12 +463,29 @@ class PDRStudyLabelStore:
         self._cached_npz = None
         self._cached_path = None
 
+    def __getstate__(self) -> dict[str, Any]:
+        """Процесс DataLoader читает свой шард по запросу; кэш в spawn не передаётся."""
+        return self.__dict__ | {"_cached_path": None, "_cached_npz": None}
+
     def _load_shard(self, path: Path) -> dict[str, np.ndarray]:
         if self._cached_path == path and self._cached_npz is not None:
             return self._cached_npz
         self.close()
         with np.load(path, allow_pickle=False) as archive:
-            self._cached_npz = {key: archive[key] for key in archive.files}
+            common = ("offsets", "samples", "provenance", "train_mask", "transition_eval_mask")
+            shard = {key: archive[key] for key in common if key in archive.files}
+            if self.is_expert:
+                shard["directions"] = archive["directions"]
+            else:
+                # Оставляем одну строку, чтобы срез не удерживал матрицу всех РНМ.
+                shard["directions"] = archive["directions"][self.algorithm_index].copy()
+                if "all_margins" in archive.files:
+                    for key in ("all_margins", "all_confidences", "all_warmup"):
+                        shard[key] = archive[key][self.algorithm_index].copy()
+                elif self.algorithm_id == self.manifest["teacher_algorithm_id"]:
+                    for key in ("teacher_margin", "teacher_confidence", "teacher_warmup"):
+                        shard[key] = archive[key]
+        self._cached_npz = shard
         self._cached_path = path
         return self._cached_npz
 

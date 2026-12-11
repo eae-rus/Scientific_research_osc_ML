@@ -186,6 +186,8 @@ class PDRTaskDataset(Dataset):
         # Индексация валидных окон для обучения
         self.samples: List[Tuple[int, int]] = []  # (record_idx, window_idx)
         self._build_sample_index()
+        if self.label_store is not None:
+            self.label_store.close()
         # Callback нужен только в главном процессе при построении индекса.
         # Не переносим лишнее состояние ProgressReporter в DataLoader workers.
         self.index_progress_callback = None

@@ -48,4 +48,4 @@ def test_french_source_reopens_memmap_in_worker(tmp_path: Path) -> None:
 
     assert len(payload) < 10_000
     assert isinstance(restored.data, np.memmap)
-    assert np.array_equal(restored.load_signal(0), expected)
+    np.testing.assert_array_equal(restored.load_signal(0), expected)

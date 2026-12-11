@@ -677,11 +677,14 @@ def _export_training_history(log_path: Path, output_dir: Path) -> None:
         json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     try:
-        import matplotlib.pyplot as plt
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
     except ModuleNotFoundError:
         return
     epochs = [record["epoch"] for record in records]
-    figure, axes = plt.subplots(2, 1, figsize=(9, 8), sharex=True)
+    figure = Figure(figsize=(9, 8))
+    FigureCanvasAgg(figure)
+    axes = figure.subplots(2, 1, sharex=True)
     axes[0].plot(epochs, [record["train_loss"] for record in records], marker="o", label="train loss")
     axes[0].set_ylabel("Loss")
     axes[0].grid(True, alpha=0.3)
@@ -706,7 +709,7 @@ def _export_training_history(log_path: Path, output_dir: Path) -> None:
     axes[1].legend()
     figure.tight_layout()
     figure.savefig(output_dir / "training_history.png", dpi=160)
-    plt.close(figure)
+    figure.clear()
 
 
 def _archive_existing_output(output_dir: Path) -> Path | None:
@@ -922,18 +925,27 @@ def run(
         resume_epoch_hint,
         WeightedRandomSampler,
     )
+    rotate_train_pool = (
+        (cfg.stage == "weak" and cfg.rotate_weak_records_each_epoch)
+        or (cfg.stage == "expert" and (
+            cfg.rotate_expert_samples_each_epoch or cfg.rotate_expert_replay_records_each_epoch
+        ))
+    )
+    # Windows создаёт отдельные процессы через spawn. Завершаем процессы
+    # валидации до следующего запуска train и ограничиваем очередь пакетов.
+    keep_workers = cfg.num_workers > 0 and sys.platform != "win32"
+    loader_options = {"num_workers": cfg.num_workers, "collate_fn": _collate}
+    if cfg.num_workers > 0 and sys.platform == "win32":
+        loader_options["prefetch_factor"] = 1
     train_loader = DataLoader(
         train_dataset, batch_size=cfg.batch_size, sampler=sampler,
-        num_workers=cfg.num_workers, collate_fn=_collate,
-        persistent_workers=(
-            cfg.num_workers > 0
-            and not (cfg.stage == "weak" and cfg.rotate_weak_records_each_epoch)
-        ),
+        persistent_workers=keep_workers and not rotate_train_pool,
+        **loader_options,
     )
     validation_loader = DataLoader(
         validation_dataset, batch_size=cfg.batch_size, shuffle=False,
-        num_workers=cfg.num_workers, collate_fn=_collate,
-        persistent_workers=cfg.num_workers > 0,
+        persistent_workers=keep_workers,
+        **loader_options,
     )
     model, head, initialization = _build_model(
         cfg,
@@ -1050,22 +1062,17 @@ def run(
         pool_prepare_seconds = (
             initial_train_pool_prepare_seconds if epoch == resume_epoch_hint else 0.0
         )
-        rotate_train_pool = (
-            (cfg.stage == "weak" and cfg.rotate_weak_records_each_epoch)
-            or (cfg.stage == "expert" and cfg.rotate_expert_samples_each_epoch)
-            or (cfg.stage == "expert" and cfg.rotate_expert_replay_records_each_epoch)
-        )
         if rotate_train_pool and epoch != resume_epoch_hint:
             # Индекс остаётся ограниченным по размеру, но набор записей меняется
             # между эпохами. DataLoader пересоздаётся, чтобы Windows workers не
             # удерживали dataset предыдущего пула.
             pool_prepare_started = time.time()
-            rebuilt_groups = (
+            train_groups = (
                 _weak_groups(cfg, "train", True, epoch=epoch)
                 if cfg.stage == "weak"
                 else _expert_groups(cfg, "train", True, epoch=epoch)
             )
-            train_groups = [(name, dataset) for name, dataset in rebuilt_groups if len(dataset)]
+            train_groups = [(name, dataset) for name, dataset in train_groups if len(dataset)]
             if not train_groups:
                 raise RuntimeError(f"Пустой {cfg.stage} train-пул на эпохе {epoch + 1}")
             train_dataset = ConcatDataset([dataset for _, dataset in train_groups])
@@ -1080,9 +1087,8 @@ def run(
                 train_dataset,
                 batch_size=cfg.batch_size,
                 sampler=sampler,
-                num_workers=cfg.num_workers,
-                collate_fn=_collate,
                 persistent_workers=False,
+                **loader_options,
             )
             pool_prepare_seconds = time.time() - pool_prepare_started
         started = time.time()
@@ -1443,7 +1449,7 @@ def run_manual() -> None:
     # Оптимизация и загрузка.
     LEARNING_RATE = 1e-4
     WEIGHT_DECAY = 1e-4
-    NUM_WORKERS = 4                 # Windows: начать с 0; затем можно проверить 2
+    NUM_WORKERS = 0                # 0: загрузка в основном процессе; >0: столько процессов на DataLoader.
     DEVICE = "cuda"                # cuda требует GPU; cpu — явный режим, auto — автоматический выбор.
     AUGMENTATION_PROBABILITY = 0.5
 

@@ -1,5 +1,6 @@
 import json
 import os
+import pickle
 
 import numpy as np
 import pytest
@@ -210,6 +211,13 @@ def test_sharded_label_store_reads_teacher_and_other_algorithm(tmp_path) -> None
     assert comparison_record["directions"].tolist() == [0, 0, 1]
     assert comparison_record["margins"].tolist() == pytest.approx([-0.4, -0.3, 0.2])
     assert comparison_record["confidences"].tolist() == pytest.approx([0.7, 0.8, 0.9])
+    assert comparison._cached_npz["directions"].shape == (3,)
+    assert comparison._cached_npz["all_margins"].shape == (3,)
+    # Windows spawn передаёт карту записей, а рабочий процесс заново читает шард.
+    worker = pickle.loads(pickle.dumps(comparison))
+    assert worker._cached_npz is None and worker._cached_path is None
+    for key, values in comparison_record.items():
+        np.testing.assert_array_equal(worker.get_record(7)[key], values)
     comparison.close()
 
 
