@@ -1449,7 +1449,7 @@ def run_manual() -> None:
     # Оптимизация и загрузка.
     LEARNING_RATE = 1e-4
     WEIGHT_DECAY = 1e-4
-    NUM_WORKERS = 0                # 0: загрузка в основном процессе; >0: столько процессов на DataLoader.
+    NUM_WORKERS = 4                # 0: загрузка в основном процессе; >0: столько процессов на DataLoader.
     DEVICE = "cuda"                # cuda требует GPU; cpu — явный режим, auto — автоматический выбор.
     AUGMENTATION_PROBABILITY = 0.5
 
