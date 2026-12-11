@@ -27,7 +27,7 @@ VENV_PYTHON = ".venv/Scripts/python.exe" if os.name == "nt" else ".venv/bin/pyth
 INDUSTRY_PYTHON = INDUSTRY_PROJECT / VENV_PYTHON
 RUN_QWEN = True
 RESUME_FROM_INVENTORY = True  # F5: продолжить по сохранённому реестру. False — заново обойти архив.
-REVIEW_LIMIT = 100  # Новые уточнения роли за запуск. None — без лимита, 0 — только разбор отчётов.
+REVIEW_LIMIT = None  # Новые уточнения роли за запуск. None — без лимита, 0 — только разбор отчётов.
 REPORT_LIMIT = None  # Например 30 новых разборов за запуск. None означает без лимита.
 REPORT_DECISIONS = {}  # Относительный путь с разделителем / и значение "report" или "other".
 

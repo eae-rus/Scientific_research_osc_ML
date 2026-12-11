@@ -11,11 +11,20 @@ from osc_tools.features.phasor import (
     calculate_symmetrical_components,
     calculate_symmetrical_components_from_line,
 )
-from .phase5_contracts import CHANNEL_ORDER, ChannelProvenance, available_harmonics
+from .phase5_contracts import (
+    CHANNEL_ORDER,
+    ChannelProvenance,
+    TemporalMode,
+    TimebaseContract,
+    available_harmonics,
+    periods_to_samples,
+    spectral_positions,
+)
 
 
-FeatureVersion = Literal["A", "B", "B_H123"]
+FeatureVersion = Literal["A", "B", "B_H123", "B_PHASE", "B_PHASE_H123"]
 SYMMETRIC_NAMES = ("I1", "I2", "I0", "U1", "U2", "U0")
+PHASE_CHANNELS = ("IA", "IB", "IC", "UA", "UB", "UC")
 
 
 @dataclass(frozen=True)
@@ -27,17 +36,41 @@ class SpectralFeatureConfig:
     low_periods: tuple[int, ...] = (2, 4, 6, 10)
 
     def __post_init__(self) -> None:
-        if self.version == "B_H123":
+        if self.version in ("B_H123", "B_PHASE_H123"):
             # Отдельный контракт: три гармоники, без низкочастотных окон.
             # Схемы A/B и их checkpoint остаются неизменными.
             object.__setattr__(self, "standard_harmonics", 3)
             object.__setattr__(self, "low_periods", ())
-        elif self.version not in ("A", "B"):
+        elif self.version not in ("A", "B", "B_PHASE"):
             raise ValueError(f"Неизвестный спектральный контракт: {self.version}")
 
     @property
     def contract_name(self) -> str:
         return f"feature_contract_v2_{self.version.lower()}"
+
+    @property
+    def phase_channels(self) -> bool:
+        return self.version in ("B_PHASE", "B_PHASE_H123")
+
+    def pdr_context_samples(self, timebase: TimebaseContract) -> int:
+        """Размер целого окна РНМ, включая предысторию Фурье."""
+        periods = 10 if self.phase_channels else (
+            timebase.window_periods + max(self.low_periods, default=1)
+        )
+        return periods_to_samples(periods, timebase.spp)
+
+    def pdr_positions(self, timebase: TimebaseContract, mode: TemporalMode) -> tuple[int, ...]:
+        """Позиции срезов внутри окна РНМ, от первой доступной гармоники."""
+        history = 1 if self.phase_channels else max(self.low_periods, default=1)
+        total = self.pdr_context_samples(timebase)
+        positions = spectral_positions(
+            total, timebase.spp, mode, history_periods=history,
+            stride_fraction=timebase.stride_fraction,
+        )
+        if self.phase_channels and positions[-1] != total - 1:
+            # У последовательности с округлённым шагом крайний срез нужен для lp10.
+            positions += (total - 1,)
+        return positions
 
 
 @dataclass(frozen=True)
@@ -60,7 +93,11 @@ class SpectralFeatureBuilder:
         names: list[str] = []
         groups: list[str] = []
         harmonics = [f"h{h}" for h in range(1, self.config.standard_harmonics + 1)] + [f"lp{p}" for p in self.config.low_periods]
-        bases = CHANNEL_ORDER if self.config.version == "A" else SYMMETRIC_NAMES
+        bases = SYMMETRIC_NAMES
+        if self.config.version == "A":
+            bases = CHANNEL_ORDER
+        elif self.config.phase_channels:
+            bases = PHASE_CHANNELS
         for harmonic in harmonics:
             for base in bases:
                 names.extend((f"{base}_{harmonic}_magnitude", f"{base}_{harmonic}_angle"))
@@ -78,8 +115,8 @@ class SpectralFeatureBuilder:
               ) -> tuple[np.ndarray, np.ndarray, dict[str, object]]:
         """Вернуть ``features, missing_mask, metadata`` для raw `(T, 8)` окна.
 
-        Недоступные по Найквисту и физически отсутствующие компоненты остаются
-        NaN; mask имеет ту же форму, что и внешний mag+angle contract.
+        Недоступные компоненты помечаются в mask формы mag+angle.
+        Недоступные субгармоники фазного входа зануляются, прочие пропуски — NaN.
         """
         raw = np.asarray(raw, dtype=np.float32)
         if raw.ndim != 2 or raw.shape[1] != 8:
@@ -109,13 +146,19 @@ class SpectralFeatureBuilder:
             phase = standard[:, :, harmonic]
             if harmonic + 1 not in available:
                 phase[:] = np.nan + 1j * np.nan
-            blocks.append(self._block(
-                phase, voltage_basis, include_phase=self.config.version == "A",
-                include_symmetric=self.config.version != "A" or harmonic == 0,
-            ))
+            if self.config.phase_channels:
+                blocks.append(self._phase_block(phase, voltage_basis, channel_provenance_array))
+            else:
+                blocks.append(self._block(
+                    phase, voltage_basis, include_phase=self.config.version == "A",
+                    include_symmetric=self.config.version != "A" or harmonic == 0,
+                ))
         for phase in lows:
-            blocks.append(self._block(phase, voltage_basis, include_phase=self.config.version == "A",
-                                      include_symmetric=self.config.version != "A"))
+            if self.config.phase_channels:
+                blocks.append(self._phase_block(phase, voltage_basis, channel_provenance_array))
+            else:
+                blocks.append(self._block(phase, voltage_basis, include_phase=self.config.version == "A",
+                                          include_symmetric=self.config.version != "A"))
         features = np.concatenate(blocks, axis=1).astype(np.float32)
         missing_mask = ~np.isfinite(features)
         feature_provenance = self._feature_provenance(
@@ -123,12 +166,16 @@ class SpectralFeatureBuilder:
         )
         # Ранний пуск: ноль — заглушка, не измеренная нулевая компонента.
         # Маска остаётся True; недоступность по Найквисту/каналам не снимается.
-        if zero_unavailable_low_history:
+        if self.config.phase_channels and self.config.low_periods:
+            n_low = 2 * len(PHASE_CHANNELS) * len(self.config.low_periods)
+            low = features[:, -n_low:]
+            low[~np.isfinite(low)] = 0.0
+        elif zero_unavailable_low_history:
             for column, name in enumerate(self.schema.names):
                 harmonic = name.rsplit("_", 2)[1]
                 if harmonic.startswith("lp"):
-                    unavailable = positions_array < spp * int(harmonic[2:]) - 1
-                    features[unavailable, column] = 0.0
+                    too_early = positions_array < spp * int(harmonic[2:]) - 1
+                    features[too_early, column] = 0.0
         return features, missing_mask, {
             "phasor_backend": phasor_backend,
             "zero_unavailable_low_history": zero_unavailable_low_history,
@@ -137,6 +184,15 @@ class SpectralFeatureBuilder:
             "positions": positions_array.tolist(), "position_semantics": "window_end_inclusive",
             "feature_provenance": feature_provenance.tolist(),
         }
+
+    def unavailable_low_history(self, positions: np.ndarray, spp: int) -> np.ndarray:
+        """Маска субгармоник, для которых с начала окна ещё не хватает отсчётов."""
+        mask = np.zeros((len(positions), len(self.schema.names)), dtype=bool)
+        for column, name in enumerate(self.schema.names):
+            harmonic = name.rsplit("_", 2)[1]
+            if harmonic.startswith("lp"):
+                mask[:, column] = positions < spp * int(harmonic[2:]) - 1
+        return mask
 
     def _feature_provenance(
         self,
@@ -148,11 +204,14 @@ class SpectralFeatureBuilder:
 
         current_ok = np.all(channels[:3] != int(ChannelProvenance.MISSING))
         voltage_ok = np.all(channels[4:7] != int(ChannelProvenance.MISSING))
+        line_ok = np.count_nonzero(channels[4:7] != ChannelProvenance.MISSING) >= 2
         result: list[int] = []
         for name in self.schema.names:
             base, harmonic, _component = name.rsplit("_", 2)
             if harmonic.startswith("h") and int(harmonic[1:]) not in available:
                 result.append(int(ChannelProvenance.MISSING))
+            elif self.config.phase_channels and voltage_basis == "line" and base in PHASE_CHANNELS[3:]:
+                result.append(int(ChannelProvenance.DERIVED if line_ok else ChannelProvenance.MISSING))
             elif base in CHANNEL_ORDER:
                 result.append(int(channels[CHANNEL_ORDER.index(base)]))
             elif base.startswith("I"):
@@ -211,8 +270,31 @@ class SpectralFeatureBuilder:
         voltage_reference = phase[:, 4]
         voltage_is_valid = np.isfinite(voltage_reference.real) & np.isfinite(voltage_reference.imag)
         reference = np.where(voltage_is_valid, voltage_reference, phase[:, 0])
+        return self._polar(complex_values, reference)
+
+    @staticmethod
+    def _phase_block(phasors: np.ndarray, voltage_basis: str, provenance: np.ndarray) -> np.ndarray:
+        """Шесть пофазных величин с общей угловой опорой для данного среза."""
+        indices = (0, 1, 2, 4, 5, 6)
+        values = phasors[:, indices]
+        values[:, provenance[list(indices)] == ChannelProvenance.MISSING] = np.nan + 1j * np.nan
+        if voltage_basis == "line":
+            line = values[:, 3:]
+            valid = np.isfinite(line)
+            # При двух линейных напряжениях третье задаёт закон Кирхгофа.
+            closed = np.where(valid, line, -np.where(valid, line, 0).sum(axis=1, keepdims=True))
+            # UA+UB+UC=0 задаёт виртуальную нейтраль. U0 из линейных измерений недоступно.
+            phase = (closed - np.roll(closed, 1, axis=1)) / 3
+            phase[valid.sum(axis=1) < 2] = np.nan + 1j * np.nan
+            values[:, 3:] = phase
+        ordered = values[:, (3, 4, 5, 0, 1, 2)]
+        reference = ordered[np.arange(len(ordered)), np.isfinite(ordered).argmax(axis=1)]
+        return SpectralFeatureBuilder._polar(values, reference)
+
+    @staticmethod
+    def _polar(complex_values: np.ndarray, reference: np.ndarray) -> np.ndarray:
         angle = (np.angle(complex_values) - np.angle(reference)[:, None]) % (2 * np.pi)
-        polar = np.empty((phase.shape[0], complex_values.shape[1] * 2), dtype=np.float32)
+        polar = np.empty((len(complex_values), complex_values.shape[1] * 2), dtype=np.float32)
         polar[:, 0::2] = np.abs(complex_values)
         polar[:, 1::2] = angle
         return polar

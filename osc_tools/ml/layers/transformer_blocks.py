@@ -40,6 +40,11 @@ if _fast_kan_path not in sys.path:
 from fastkan import FastKANLayer  # noqa: E402
 
 
+def _signed_complex(coordinate: torch.Tensor, angle: torch.Tensor) -> torch.Tensor:
+    """Вычислить x·exp(jφ) для знаковой координаты с корректным градиентом."""
+    return torch.complex(coordinate * torch.cos(angle), coordinate * torch.sin(angle))
+
+
 # ---------------------------------------------------------------------------
 # AmpOnlyLayerNorm: LayerNorm только для амплитудной половины вектора
 # ---------------------------------------------------------------------------
@@ -528,6 +533,7 @@ class PhysicalStem(nn.Module):
         disable_kan: bool = False,
         disable_phase_shift: bool = False,
         cyclic_angle_encoding: bool = False,
+        signed_complex_input: bool = False,
     ) -> None:
         super().__init__()
 
@@ -540,6 +546,7 @@ class PhysicalStem(nn.Module):
         self.d_model = d_model
         self.use_angle_gate = use_angle_gate
         self.cyclic_angle_encoding = cyclic_angle_encoding
+        self.signed_complex_input = signed_complex_input
 
         # Флаги абляции: runtime-переключение через set_ablation()
         self.disable_interaction = disable_interaction
@@ -691,7 +698,9 @@ class PhysicalStem(nn.Module):
                                         device=x.device, dtype=x.dtype)
                 inter_angle = torch.zeros_like(inter_amp)
             else:
-                z_input = torch.polar(amp_flat, rotated_angle)  # complex64
+                # Обучаемая заглушка отсутствующего модуля может иметь знак.
+                z_input = (_signed_complex(amp_flat, rotated_angle) if self.signed_complex_input
+                           else torch.polar(amp_flat, rotated_angle))
                 z_inter = self.interaction(z_input)
                 inter_amp = z_inter.abs()     # (B*T, num_interaction_pairs)
                 inter_angle = z_inter.angle() # (B*T, num_interaction_pairs)
@@ -854,6 +863,7 @@ class PhysicalKANFeedForward(nn.Module):
         kan_grid_size: int = 5,
         use_angle_gate: bool = True,
         dropout: float = 0.1,
+        signed_complex_input: bool = False,
     ) -> None:
         super().__init__()
         assert d_model % 2 == 0, f"d_model должен быть чётным, получено {d_model}"
@@ -866,6 +876,7 @@ class PhysicalKANFeedForward(nn.Module):
         self.d_model = d_model
         self.d_complex = d_complex
         self.use_angle_gate = use_angle_gate
+        self.signed_complex_input = signed_complex_input
 
         # --- KAN для амплитудных признаков ---
         self.kan_amp1 = FastKANLayer(
@@ -931,7 +942,11 @@ class PhysicalKANFeedForward(nn.Module):
             # compatibility before new physical-FFN runs. Do not silently add
             # abs/softplus to old models. Task and acceptance criteria:
             # docs/phase_discription/phase_5/PHASE_5_PLAN.md (POLAR-SIGN-01).
-            z_in = torch.polar(x_amp, x_angle)
+            if self.signed_complex_input:
+                # Нормализованная координата знаковая: z = x_amp · exp(j·x_angle).
+                z_in = _signed_complex(x_amp, x_angle)
+            else:
+                z_in = torch.polar(x_amp, x_angle)
             z_out = self.interaction(z_in)
 
             inter_proj_amp = self.interaction_proj_amp(z_out.abs())

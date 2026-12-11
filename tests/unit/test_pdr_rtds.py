@@ -92,6 +92,9 @@ def test_verified_metrics_ignore_extra_signals_and_protect_automatic(tmp_path, m
     assert result["n_verified_records"] == 1
     assert len(result["record_section_metrics"]) == 42
     assert all(r["state_accuracy"] == 1 for r in result["record_section_metrics"])
+    latest = module.evaluate_verified(latest_only=True)
+    assert len(latest["record_section_metrics"]) == 30
+    assert all(not name.endswith("_best") for name in latest["macro_by_record_section"])
     changed = list(digital)
     changed[2] = replace(changed[2], values=np.zeros(2, dtype=np.uint8))
     write_comtrade_ascii(replace(exported, digital=tuple(changed)), cfg, cfg.with_suffix(".dat"))

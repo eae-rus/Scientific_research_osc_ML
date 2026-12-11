@@ -201,6 +201,46 @@ def test_gallery_cached_features_match_training_windows(mode, spp):
         expected = np.broadcast_to(metadata["feature_provenance"], direct.shape).copy()
         expected[mask] = 0
         np.testing.assert_array_equal(prov[lookup[i]], expected)
+
+
+@pytest.mark.parametrize("mode", ["snapshot_2", "snapshot_5", "sequence_1_8"])
+def test_phase_dense_prediction_uses_the_same_window_as_training(mode, monkeypatch):
+    from scripts.visualization.generate_pdr_article_figures import _predict_cached, _record_spectral_cache
+    from osc_tools.ml.spectral_features import SpectralFeatureBuilder, SpectralFeatureConfig
+    import osc_tools.pdr.pdr_trainer as trainer
+
+    spp = 30
+    tb = TimebaseContract.create(50 * spp, 50)
+    raw = np.random.default_rng(42).normal(size=(8, 25 * spp)).astype(np.float32)
+    provenance = np.ones(8, dtype=np.uint8)
+    ends = np.array([10 * spp - 1, 20 * spp - 1, 23 * spp])
+    cache = {}
+    features, prov, lookup = _record_spectral_cache(
+        raw, provenance, "phase", tb, mode, "B_PHASE", ends, "early", shared_cache=cache,
+    )
+    builder = SpectralFeatureBuilder(SpectralFeatureConfig("B_PHASE"))
+    captured = []
+
+    def capture(_model, batch, _device):
+        captured.extend(zip(batch["features"].numpy(), batch["provenance"].numpy()))
+        return batch["features"]
+
+    def head(batch):
+        return {"logits": torch.zeros((len(batch), 2)), "applicability_logit": torch.zeros(len(batch))}
+
+    monkeypatch.setattr(trainer, "extract_backbone_features", capture)
+    _predict_cached(None, head, features, prov, lookup, "cpu", 2, cache)
+    for (actual, actual_prov), end in zip(captured, ends, strict=True):
+        direct, missing, meta = builder.build(
+            raw[:, end - 10 * spp + 1:end + 1].T, spp,
+            builder.config.pdr_positions(tb, mode), channel_provenance=provenance,
+        )
+        expected_provenance = np.broadcast_to(meta["feature_provenance"], direct.shape).copy()
+        expected_provenance[missing] = 0
+        np.testing.assert_array_equal(actual, direct)
+        np.testing.assert_array_equal(actual_prov, expected_provenance)
+
+
 def test_expert_gallery_preserves_unlabeled_for_uint8_comtrade():
     from scripts.visualization.generate_pdr_article_figures import _expert_state_track
     import numpy as np

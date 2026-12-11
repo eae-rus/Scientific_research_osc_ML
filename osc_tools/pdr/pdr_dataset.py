@@ -23,8 +23,6 @@ except ImportError:
 from osc_tools.ml.phase5_contracts import (
     TimebaseContract,
     TemporalMode,
-    periods_to_samples,
-    spectral_positions,
 )
 from osc_tools.ml.phase5_sources import DatasetSource
 from osc_tools.ml.spectral_features import SpectralFeatureBuilder, SpectralFeatureConfig
@@ -181,7 +179,9 @@ class PDRTaskDataset(Dataset):
         ver = str(feature_version).upper().removeprefix("FEATURE_CONTRACT_V2_")
         feat_config = SpectralFeatureConfig(version=ver)
         self.feature_builder = SpectralFeatureBuilder(config=feat_config)
-        self.feature_history_periods = float(max(feat_config.low_periods, default=1))
+        self.feature_history_periods = (
+            1.0 if feat_config.phase_channels else float(max(feat_config.low_periods, default=1))
+        )
 
         # Индексация валидных окон для обучения
         self.samples: List[Tuple[int, int]] = []  # (record_idx, window_idx)
@@ -220,10 +220,7 @@ class PDRTaskDataset(Dataset):
             warmup = record_labels["warmup"]
             sample_indices = record_labels["samples"]
             record_timebase = self._record_timebase(rec_idx)
-            required_samples = periods_to_samples(
-                self.feature_history_periods + record_timebase.window_periods,
-                record_timebase.spp,
-            )
+            required_samples = self.feature_builder.config.pdr_context_samples(record_timebase)
 
             # UNLABELED после полного causal-контекста — отдельная цель
             # применимости органа. Это не третий класс направления.
@@ -247,8 +244,7 @@ class PDRTaskDataset(Dataset):
                 valid_mask &= train_mask
             elif self.sample_subset == "transition":
                 valid_mask &= transition_mask
-            # Для совместимости с SSL backbone нужен полный causal-фрагмент:
-            # feature history (до 10 периодов для lp10) + 10 периодов модели.
+            # В обучении и выборочной оценке используем только полный контекст модели.
             valid_mask &= sample_indices >= (required_samples - 1)
             valid_mask &= (sample_indices % self.index_stride_samples) == 0
 
@@ -347,8 +343,7 @@ class PDRTaskDataset(Dataset):
         confidence_val = float(record_labels["confidences"][w_idx])
         sample_end_idx = int(record_labels["samples"][w_idx])
 
-        total_periods = self.feature_history_periods + record_timebase.window_periods
-        total_samples = periods_to_samples(total_periods, record_timebase.spp)
+        total_samples = self.feature_builder.config.pdr_context_samples(record_timebase)
         start_idx = sample_end_idx - total_samples + 1
         if start_idx < 0:
             raise RuntimeError("В индекс PDRTaskDataset попала точка без полного causal-контекста")
@@ -360,15 +355,9 @@ class PDRTaskDataset(Dataset):
             sub_signal_raw, provenance, augmentation_code = self._augment_invariant(
                 sub_signal_raw, provenance, rec_idx, w_idx
             )
-        positions = spectral_positions(
-            total_samples,
-            record_timebase.spp,
-            self.temporal_mode,
-            history_periods=self.feature_history_periods,
-            stride_fraction=record_timebase.stride_fraction,
-        )
+        positions = self.feature_builder.config.pdr_positions(record_timebase, self.temporal_mode)
 
-        # Тот же temporal/feature contract, который использовался в SSL pretrain.
+        # Контракт входа общий для обучения и плотного инференса.
         spectral_feat, missing_mask, meta_feat = self.feature_builder.build(
             sub_signal_raw.T,
             spp=record_timebase.spp,

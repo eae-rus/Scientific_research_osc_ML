@@ -63,6 +63,32 @@ def test_h123_deep24_forward_backward_and_checkpoint_contract(tmp_path):
         _build_model(cfg, None, path)
 
 
+def test_phase_checkpoint_contract_and_signed_ffn_gradient(tmp_path) -> None:
+    from dataclasses import asdict
+    from scripts.phase5_experiments.run_phase5_pdr_training import PDRTrainingConfig, _build_model
+
+    cfg = PDRTrainingConfig(feature_version="B_PHASE")
+    assert not cfg.use_ssl_initialization
+    model, _, _ = _build_model(cfg, None, None)
+    path = tmp_path / "latest_checkpoint.pt"
+    torch.save({"config": asdict(PDRTrainingConfig())}, path)
+    with pytest.raises(ValueError, match="B_PHASE"):
+        _build_model(cfg, None, path)
+
+    ffn = model.encoder_blocks[0].ffn
+    seen = []
+    hook = ffn.interaction.register_forward_pre_hook(lambda _module, args: seen.append(args[0]))
+    signed = torch.linspace(-1, 1, ffn.d_complex)
+    angles = torch.full_like(signed, 0.3)
+    hidden = torch.cat((signed, angles)).view(1, 1, -1).requires_grad_()
+    ffn(hidden)
+    hook.remove()
+    value = seen[0]
+    torch.testing.assert_close(value.real.ravel(), signed * angles.cos())
+    value.real.sum().backward()
+    torch.testing.assert_close(hidden.grad[0, 0, :ffn.d_complex], angles.cos())
+
+
 class _ContractBackbone(nn.Module):
     def forward(self, x, mode="features", provenance=None):
         assert x.ndim == 3  # (B,C,T)

@@ -284,8 +284,8 @@ def augment_h123(input_root: Path, output_root: Path, *, max_records: int | None
                     shared = {}
                     for name, (cfg, model, head, device, _) in models.items():
                         from osc_tools.ml.spectral_features import SpectralFeatureConfig
-                        history = max(SpectralFeatureConfig(cfg.feature_version).low_periods, default=1)
-                        first = tb.spp-1 if STARTUP_POLICY == "early" else (10+history)*tb.spp-1
+                        context = SpectralFeatureConfig(cfg.feature_version).pdr_context_samples(tb)
+                        first = tb.spp - 1 if STARTUP_POLICY == "early" else context - 1
                         ends = np.arange(first, edited.n_samples)
                         print(f"[Модель] {completed+1}/{len(paths)} {path.stem}, S{section}, {name}", flush=True)
                         f, p, lookup = _record_spectral_cache(signals, prov, "phase", tb, cfg.temporal_mode,
@@ -451,7 +451,8 @@ def _comparison_metrics(target: np.ndarray, applicable: np.ndarray, direction: n
     }
 
 
-def evaluate_verified(*, preliminary: bool = False, root: Path | None = None, output: Path | None = None) -> dict:
+def evaluate_verified(*, preliminary: bool = False, root: Path | None = None,
+                      output: Path | None = None, latest_only: bool = False) -> dict:
     """Прочитать принятые экспертом пары; лишние сигналы игнорируются.
 
     Сверка аналоговых отсчётов защищает от случайной подмены опыта. Автоматические
@@ -515,6 +516,8 @@ def evaluate_verified(*, preliminary: bool = False, root: Path | None = None, ou
             names = list(DEFAULT_ALGORITHMS) + [f"nn_{stage}_{mode}_{kind}" for stage in ("weak", "expert") for mode in MODES for kind in ("last", "best")]
             names += metadata.get("additional_algorithm_ids", [])
             for name in names:
+                if latest_only and name.startswith("nn_") and name.endswith("_best"):
+                    continue
                 fwd_key, valid_key = prefix + name + "__FWD", prefix + name + "__VALID"
                 if fwd_key not in edited.digital or valid_key not in edited.digital:
                     raise ValueError(f"Нет расчёта {name} в {cfg_path}; сначала нужен полный экспорт")
@@ -547,19 +550,26 @@ def evaluate_verified(*, preliminary: bool = False, root: Path | None = None, ou
 
 def run_manual() -> None:
     # F5: дополнить копии и сразу собрать статистику; CLI сохраняет прежние команды.
-    from scripts.phase5_experiments.evaluate_pdr_expert_holdout import MANUAL_MODEL_RUNS, MANUAL_CHECKPOINT_KINDS
-    MODEL_RUNS = MANUAL_MODEL_RUNS  # Общий редактируемый список папок моделей в evaluate_pdr_expert_holdout.py.
-    CHECKPOINT_KINDS = MANUAL_CHECKPOINT_KINDS  # latest/best; не подменяются автоматически.
+    from scripts.phase5_experiments.evaluate_pdr_expert_holdout import (
+        MANUAL_MODEL_RUNS, MANUAL_CHECKPOINT_KINDS, PHASE_MODEL_RUNS, PHASE_CHECKPOINT_KINDS,
+    )
+    MODEL_RUNS = PHASE_MODEL_RUNS  # Общий список фазных моделей; MANUAL_MODEL_RUNS — исходный опыт H123-D24.
+    phase_series = MODEL_RUNS == PHASE_MODEL_RUNS
+    CHECKPOINT_KINDS = PHASE_CHECKPOINT_KINDS if phase_series else MANUAL_CHECKPOINT_KINDS
     ACTION = "augment_models"  # augment_models | evaluate_models | original_export | evaluate_original
     LABELS_ROOT = VERIFIED_ROOT  # Авторские файлы: читаются, не изменяются.
-    AUGMENTED_ROOT = PROJECT_ROOT / "data/phase5/pdr_rtds_review_h123"  # Отдельные копии со всеми прежними ответами.
     SKIP_EXISTING = True  # Совместимые законченные пары не рассчитываются заново.
     MAX_FILES = None  # None: все 100; 1: проба, не итоговая оценка.
+    series = "_phase" if phase_series else "_h123"
+    if MAX_FILES is not None:
+        series += "_smoke"
+    augmented_root = PROJECT_ROOT / f"data/phase5/pdr_rtds_review{series}"
     if ACTION == "augment_models":
-        augment_h123(LABELS_ROOT, AUGMENTED_ROOT, max_records=MAX_FILES, skip_existing=SKIP_EXISTING,
+        augment_h123(LABELS_ROOT, augmented_root, max_records=MAX_FILES, skip_existing=SKIP_EXISTING,
                      model_runs=MODEL_RUNS, checkpoint_kinds=CHECKPOINT_KINDS)
     if ACTION in ("augment_models", "evaluate_models"):
-        evaluate_verified(root=AUGMENTED_ROOT, output=PROJECT_ROOT / "data/phase5/pdr_rtds_evaluation_h123.json")
+        evaluate_verified(root=augmented_root, latest_only=phase_series,
+                          output=PROJECT_ROOT / f"data/phase5/pdr_rtds_evaluation{series}.json")
     elif ACTION == "original_export":
         run(prepare_only=PREPARE_ONLY, max_records=MAX_RECORDS)
     elif ACTION == "evaluate_original":

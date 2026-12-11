@@ -521,6 +521,18 @@ MANUAL_MODEL_RUNS = {
     "expert_snapshot_5_h123_deep24": "experiments/phase5/pdr_expert_snapshot_5_stride5_h123_deep24",
 }
 MANUAL_CHECKPOINT_KINDS = ("latest", "best")  # Можно оставить только ("latest",).
+PHASE_MODEL_RUNS = {
+    f"{stage}_{variant}_phase": f"experiments/phase5/pdr_{stage}_{folder}_phase"
+    for stage in ("weak", "expert")
+    for variant, folder in (
+        ("sequence_1_8", "sequence_1_8_stride5"),
+        ("snapshot_2", "snapshot_2_stride5"),
+        ("snapshot_5", "snapshot_5_stride5"),
+        ("snapshot_5_h123_deep24", "snapshot_5_stride5_h123_deep24"),
+    )
+}
+PHASE_EVALUATION_ROOT = PROJECT_ROOT / "data/phase5/pdr_model_evaluation_phase"
+PHASE_CHECKPOINT_KINDS = ("latest",)
 
 
 def run_h123_evaluations(*, teacher: bool = False, skip_existing: bool = True,
@@ -580,15 +592,29 @@ def run_h123_evaluations(*, teacher: bool = False, skip_existing: bool = True,
 def run_manual() -> None:
     """Ручная проверка одинакового expert-эталона для weak и expert моделей."""
 
-    RUN_PROFILE = "selected"  # selected: MANUAL_MODEL_RUNS выше; legacy: прежние три модели и формульные органы.
+    RUN_PROFILE = "phase"  # phase: четыре фазные модели; selected: MANUAL_MODEL_RUNS; legacy: прежние три и формулы.
     SKIP_EXISTING = True  # Пропускать только проверенные совместимые результаты; False — пересчитать.
     MAX_SAMPLES_PER_RECORD = 256  # Максимум проверяемых точек одной осциллограммы, не ограничение числа файлов.
     NUM_WORKERS = 0  # Процессы загрузки: 0 проще для Windows и контрольного запуска.
+    if RUN_PROFILE == "phase":
+        run_h123_evaluations(skip_existing=SKIP_EXISTING, max_samples=MAX_SAMPLES_PER_RECORD,
+                            workers=NUM_WORKERS, model_runs=PHASE_MODEL_RUNS,
+                            checkpoint_kinds=PHASE_CHECKPOINT_KINDS, output_root=PHASE_EVALUATION_ROOT)
+        first_expert = PHASE_MODEL_RUNS["expert_sequence_1_8_phase"]
+        evaluate_analytical_algorithms_on_neural_grid(
+            PROJECT_ROOT / first_expert / "config.json",
+            PROJECT_ROOT / "data/phase5/pdr_labels_v6",
+            PHASE_EVALUATION_ROOT / "analytical_validation_v6.json",
+            max_samples_per_record=MAX_SAMPLES_PER_RECORD,
+        )
+        from scripts.visualization.generate_pdr_article_figures import plot_fig10
+        plot_fig10(phase_root=PHASE_EVALUATION_ROOT)
+        return
     if RUN_PROFILE in ("selected", "h123"):
         run_h123_evaluations(skip_existing=SKIP_EXISTING, max_samples=MAX_SAMPLES_PER_RECORD, workers=NUM_WORKERS)
         return
     if RUN_PROFILE != "legacy":
-        raise ValueError("RUN_PROFILE: selected или legacy")
+        raise ValueError("RUN_PROFILE: phase, selected или legacy")
     # Holdout добавить только после фиксации архитектуры/порогов:
     # SPLITS = ("validation", "holdout")
     SPLITS = ("validation",)

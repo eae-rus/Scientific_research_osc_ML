@@ -280,6 +280,7 @@ class PhysicalKANTransformer(BaseModel):
         max_seq_len: int = 128,
         cyclic_angle_encoding: bool = False,
         use_provenance_embedding: bool = False,
+        signed_complex_input: bool = False,
     ) -> None:
         super().__init__()
 
@@ -306,6 +307,7 @@ class PhysicalKANTransformer(BaseModel):
             dropout=dropout,
             disable_kan=disable_stem_kan,
             cyclic_angle_encoding=cyclic_angle_encoding,
+            signed_complex_input=signed_complex_input,
         )
         self.provenance_embedding: nn.Embedding | None = None
         if use_provenance_embedding:
@@ -338,6 +340,7 @@ class PhysicalKANTransformer(BaseModel):
                     kan_grid_size=kan_grid_size,
                     use_angle_gate=use_angle_gate,
                     dropout=dropout,
+                    signed_complex_input=signed_complex_input,
                 )
             elif ffn_type == 'kan':
                 ffn = KANFeedForward(

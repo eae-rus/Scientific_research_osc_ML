@@ -71,8 +71,15 @@ class PDRTrainingConfig:
         if self.model_preset == "h123_deep24":
             if self.temporal_mode != "snapshot_5":
                 raise ValueError("H123-D24 требует temporal_mode='snapshot_5'")
-            self.feature_version = "B_H123"
+            self.feature_version = (
+                "B_PHASE_H123" if self.feature_version in ("B_PHASE", "B_PHASE_H123") else "B_H123"
+            )
             # SSL старого B имеет другой вход и глубину; первый weak — с нуля.
+            self.use_ssl_initialization = False
+        elif self.feature_version == "B_PHASE_H123":
+            raise ValueError("Контракт B_PHASE_H123 требует model_preset='h123_deep24'")
+        if SpectralFeatureConfig(self.feature_version).phase_channels:
+            # У старого SSL вход той же ширины, но с другим физическим смыслом.
             self.use_ssl_initialization = False
 
 
@@ -740,17 +747,23 @@ def _build_model(cfg: PDRTrainingConfig, ssl_checkpoint: Path | None, weak_check
         max_seq_len=256,
         cyclic_angle_encoding=True,
         use_provenance_embedding=True,
+        signed_complex_input=builder.config.phase_channels,
     )
     head = PDRTaskHead(preset["d_model"], use_margin_head=True)
     initialization = "random"
     if weak_checkpoint is not None:
         checkpoint = torch.load(weak_checkpoint, map_location="cpu", weights_only=False)
         stored = checkpoint.get("config", {})
-        if cfg.model_preset == "h123_deep24" and any(
+        stored_phase = stored.get("feature_version") in ("B_PHASE", "B_PHASE_H123")
+        if (builder.config.phase_channels or stored_phase or cfg.model_preset == "h123_deep24") and any(
             stored.get(key) != getattr(cfg, key)
             for key in ("feature_version", "temporal_mode", "model_preset")
         ):
-            raise ValueError("H123-D24: нужен собственный checkpoint B_H123/snapshot_5/h123_deep24, не прежней модели B")
+            raise ValueError(
+                f"Нужен собственный checkpoint для этой конфигурации; "
+                f"несовместимый файл {weak_checkpoint}. Ожидается "
+                f"{cfg.feature_version}/{cfg.temporal_mode}/{cfg.model_preset}"
+            )
         model.load_state_dict(checkpoint["backbone_state_dict"])
         head.load_state_dict(checkpoint["head_state_dict"])
         initialization = str(weak_checkpoint)
@@ -779,6 +792,9 @@ def run(
         ssl_checkpoint = None
     if cfg.stage == "expert" and weak_checkpoint is None and not resume:
         raise ValueError("Для expert-stage обязателен checkpoint weak-stage")
+    phase_model = SpectralFeatureConfig(cfg.feature_version).phase_channels
+    if phase_model and weak_checkpoint is not None and weak_checkpoint.name != _checkpoint_filename("latest"):
+        raise ValueError("Фазная серия продолжает обучение только с latest_checkpoint.pt")
     positive_fields = (
         "epochs", "samples_per_epoch", "batch_size", "max_samples_per_record",
         "validation_max_samples_per_record", "expert_validation_max_samples_per_record",
@@ -950,6 +966,12 @@ def run(
         "direction_classes": {"REVERSE": 0, "FORWARD": 1},
         "unlabeled_is_applicability_target": True,
     }
+    if phase_model and cfg.stage == "expert":
+        if resume_checkpoint is not None:
+            config_payload["weak_checkpoint_sha256"] = resume_checkpoint["config"]["weak_checkpoint_sha256"]
+        else:
+            with weak_checkpoint.open("rb") as stream:
+                config_payload["weak_checkpoint_sha256"] = hashlib.file_digest(stream, "sha256").hexdigest()
     start_epoch = 0
     best_score = -1.0
     if resume:
@@ -1186,7 +1208,8 @@ def run(
         torch.save(state, temporary); temporary.replace(latest_checkpoint)
         if score > best_score:
             best_score = score
-            torch.save(state, output_dir / "best_model.pt")
+            if not phase_model:
+                torch.save(state, output_dir / "best_model.pt")
         print(json.dumps(record, ensure_ascii=False), flush=True)
     (output_dir / "run_summary.json").write_text(json.dumps({
         "finished_at": datetime.now().isoformat(),
@@ -1199,6 +1222,8 @@ def _default_output(cfg: PDRTrainingConfig, smoke: bool) -> Path:
     name = f"pdr_{cfg.stage}_{cfg.temporal_mode}_stride{cfg.label_stride_samples}"
     if cfg.model_preset == "h123_deep24":
         name += "_h123_deep24"
+    if SpectralFeatureConfig(cfg.feature_version).phase_channels:
+        name += "_phase"
     if smoke:
         name = "smoke_" + name
     return PROJECT_ROOT / "experiments/phase5" / name
@@ -1210,6 +1235,8 @@ def main() -> int:
     parser.add_argument("--temporal-mode", choices=("snapshot_2", "snapshot_5", "sequence_1_8"), default="snapshot_5")
     parser.add_argument("--label-stride-samples", type=int, choices=(1, 2, 5), default=5)
     parser.add_argument("--model-preset", choices=tuple(MODEL_PRESETS), default="small")
+    parser.add_argument("--feature-version", choices=("B", "B_PHASE"), default="B",
+                        help="B: симметричные составляющие; B_PHASE: пофазные признаки, окно 10T")
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--resume", action="store_true")
     parser.add_argument("--epochs", type=int, default=None)
@@ -1264,7 +1291,7 @@ def main() -> int:
     parser.add_argument("--ssl-checkpoint", type=Path, default=None)
     parser.add_argument("--weak-checkpoint", type=Path, default=None)
     parser.add_argument("--ssl-checkpoint-kind", choices=("best", "latest"), default="best")
-    parser.add_argument("--weak-checkpoint-kind", choices=("best", "latest"), default="best")
+    parser.add_argument("--weak-checkpoint-kind", choices=("best", "latest"), default="latest")
     parser.add_argument(
         "--expert-labels-root", type=Path, default=None,
         help="Папка pdr_expert_labels_v1 (по умолчанию data/phase5/pdr_expert_labels_v1)",
@@ -1281,6 +1308,7 @@ def main() -> int:
         temporal_mode=args.temporal_mode,
         label_stride_samples=args.label_stride_samples,
         model_preset=args.model_preset,
+        feature_version=args.feature_version,
     )
     if args.smoke:
         cfg.epochs = 1
@@ -1362,7 +1390,7 @@ def run_manual() -> None:
     Порядок первого эксперимента:
     1. STAGE="weak", SMOKE=True — проверка тракта.
     2. STAGE="weak", SMOKE=False — полный teacher-stage.
-    3. После появления best_model.pt/latest_checkpoint.pt: STAGE="expert",
+    3. После завершения weak и записи latest_checkpoint.pt: STAGE="expert",
        сначала smoke, затем full; checkpoint выбирается отдельным параметром.
 
     Разметка v5 остаётся доступной в каждой точке. LABEL_STRIDE_SAMPLES лишь
@@ -1375,27 +1403,28 @@ def run_manual() -> None:
     последовательно обходит weak Open_EE.
 
     После каждой эпохи создаются training_log.jsonl, training_history.json,
-    training_history.png, latest_checkpoint.pt и best_model.pt. Для продолжения
+    training_history.png и latest_checkpoint.pt. Для продолжения
     прерванного запуска используется RESUME=True. Свежий запуск с RESUME=False
     автоматически переносит прежние результаты в archive_YYYYMMDD_HHMMSS.
     RESTART_WEAK_FROM="best"/"latest" начинает новый weak-цикл с готовых весов,
     но с нулевого внутреннего индекса эпохи и новым optimizer/scheduler.
     """
     # Основной контракт опыта.
-    STAGE = "expert"                  # weak, затем expert
-    TEMPORAL_MODE = "snapshot_5"   #  snapshot_2, snapshot_5 и sequence_1_8
+    STAGE = "weak"                  # weak, затем expert
+    TEMPORAL_MODE = "sequence_1_8" # sequence_1_8, snapshot_2 или snapshot_5
     LABEL_STRIDE_SAMPLES = 5        # основной; абляция 2 и 1
-    MODEL_PRESET = "h123_deep24"          # small, medium, heavy; h123_deep24 = 24 слоя, h1–h3, обязательно snapshot_5.
-    SMOKE = False                   # True: короткая проверка перед full
+    MODEL_PRESET = "small"          # small для трёх исходных; h123_deep24 — 24 слоя, h1–h3, режим snapshot_5.
+    FEATURE_VERSION = "B_PHASE"    # B_PHASE: пофазный вход, 10T; B: прежние симметричные составляющие.
+    SMOKE = False                    # True: одна пробная эпоха в отдельном каталоге; False: полный запуск.
     RESUME = False                   # True: продолжить latest_checkpoint.pt
     SSL_CHECKPOINT_KIND = "latest"    # best или latest для инициализации weak
-    WEAK_CHECKPOINT_KIND = "latest"   # best рекомендуется; latest остаётся доступен
+    WEAK_CHECKPOINT_KIND = "latest"   # Для expert: последние веса weak. best допустим только для прежнего B.
     WEAK_CHECKPOINT_PATH = None      # None = путь автоматически совпадает с TEMPORAL_MODE
     EXPERT_LABELS_ROOT = "data/phase5/pdr_expert_labels_v1"  # Производный архив импорта, не исходная папка CFG/DAT.
-    RESTART_WEAK_FROM = "latest"        # None для первого H123-D24; best/latest — новый цикл уже обученной той же модели.
+    RESTART_WEAK_FROM = None        # Первый weak с нуля; latest — новый цикл с весами той же конфигурации.
 
     # Объём и длительность обучения.
-    EPOCHS = 100  # Итоговое число эпох цикла; при resume продолжение до этой границы, не столько дополнительных эпох.
+    EPOCHS = 300 if STAGE == "weak" else 100  # Полное число эпох до целевой границы, в том числе при resume.
     SAMPLES_PER_EPOCH = 20_000      # случайных целевых точек с возвращением
     BATCH_SIZE = 32                 # число примеров в одном шаге оптимизатора
     MAX_SAMPLES_PER_RECORD = 64     # ограничение train-индекса на осциллограмму
@@ -1415,7 +1444,7 @@ def run_manual() -> None:
     LEARNING_RATE = 1e-4
     WEIGHT_DECAY = 1e-4
     NUM_WORKERS = 4                 # Windows: начать с 0; затем можно проверить 2
-    DEVICE = "auto"                # auto, cuda или cpu
+    DEVICE = "cuda"                # cuda требует GPU; cpu — явный режим, auto — автоматический выбор.
     AUGMENTATION_PROBABILITY = 0.5
 
     # Expert-stage: 75% экспертных примеров + 25% replay обычных Open_EE.
@@ -1432,6 +1461,7 @@ def run_manual() -> None:
         temporal_mode=TEMPORAL_MODE,
         label_stride_samples=LABEL_STRIDE_SAMPLES,
         model_preset=MODEL_PRESET,
+        feature_version=FEATURE_VERSION,
         epochs=EPOCHS,
         samples_per_epoch=SAMPLES_PER_EPOCH,
         batch_size=BATCH_SIZE,
@@ -1461,6 +1491,7 @@ def run_manual() -> None:
         cfg.epochs = 1; cfg.samples_per_epoch = 64; cfg.batch_size = 8
         cfg.weak_open_records = 8; cfg.weak_french_records = 4
         cfg.weak_validation_records_per_source = 4
+        cfg.expert_validation_max_samples_per_record = 4
         cfg.expert_replay_open_records = 4; cfg.max_samples_per_record = 4
         cfg.rotate_expert_samples_each_epoch = False
         cfg.rotate_expert_replay_records_each_epoch = False

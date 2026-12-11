@@ -10,6 +10,7 @@ import os
 import sys
 import json
 from pathlib import Path
+from typing import NamedTuple
 import numpy as np
 import pandas as pd
 import matplotlib
@@ -878,10 +879,10 @@ def plot_fig9():
 # -------------------------------------------------------------
 # РИСУНОК 10: Сравнение моделей и алгоритмов на экспертной валидации
 # -------------------------------------------------------------
-def plot_fig10():
+def plot_fig10(*, phase_root: Path | None = None) -> bool:
     """Текущие веса и совпадающие экспертные сетки, с проверкой происхождения."""
     from scripts.phase5_experiments.evaluate_pdr_expert_holdout import _sha256
-    root = PROJECT_ROOT / "experiments/phase5/pdr_expert_evaluation_v3"
+    root = phase_root or PROJECT_ROOT / "experiments/phase5/pdr_expert_evaluation_v3"
     analytic_path = root / "analytical_validation_v6.json"
     if not analytic_path.exists():
         print("[Ожидание] Рисунок 10: сначала evaluate_pdr_expert_holdout.py")
@@ -902,26 +903,43 @@ def plot_fig10():
                 row[algorithm]["tp"] + row[algorithm]["tn"] + row[algorithm]["applicability_tn"]
                 for row in analytic["by_source"].values()) / metrics["n_applicability_samples"]
         panels[0].append((names[algorithm], metrics))
-    for mode in ("snapshot_2", "snapshot_5", "sequence_1_8"):
-        for stage, name in (("weak_initial", "до адаптации"), ("expert_best", "после адаптации")):
-            payload = json.loads((root / f"{mode}_{stage}.json").read_text(encoding="utf-8"))
+    models = {"snapshot_2": "Два среза", "snapshot_5": "Пять срезов", "sequence_1_8": "Последовательность"}
+    if phase_root is not None:
+        models["snapshot_5_h123_deep24"] = "H123-D24"
+    for mode, title in models.items():
+        weak_sha = None
+        for stage, name in (("weak", "до адаптации"), ("expert", "после адаптации")):
+            if phase_root is None:
+                suffix = "weak_initial" if stage == "weak" else "expert_best"
+                filename = f"{mode}_{suffix}.json"
+            else:
+                filename = f"{stage}_{mode}_phase_latest_expert_validation.json"
+            payload = json.loads((root / filename).read_text(encoding="utf-8"))
             validation = payload["splits"]["validation"]
             if validation["grid_signature"] != analytic["grid_signature"]:
                 raise ValueError("Рисунок 10: несовпадающие экспертные сетки")
             checkpoint = Path(payload["checkpoint"])
             if not checkpoint.exists() or _sha256(checkpoint) != payload["checkpoint_sha256"]:
                 raise ValueError(f"Веса изменились после оценки: {checkpoint}")
+            if phase_root is not None:
+                config = Path(payload["training_config"])
+                if checkpoint.name != "latest_checkpoint.pt" or _sha256(config) != payload["training_config_sha256"]:
+                    raise ValueError(f"Нужна актуальная оценка последних весов: {checkpoint}")
+                if stage == "weak":
+                    weak_sha = payload["checkpoint_sha256"]
+                elif json.loads(config.read_text(encoding="utf-8")).get("weak_checkpoint_sha256") != weak_sha:
+                    raise ValueError(f"Экспертная модель {title} обучалась от других weak-весов")
             metrics = dict(validation["overall"])
             metrics["joint_state_accuracy"] = sum(
                 row["joint_state_accuracy"] * row["n_applicability_samples"]
                 for row in validation["by_source"].values()) / metrics["n_applicability_samples"]
-            panels[1].append((f"{mode}: {name}", metrics))
+            panels[1].append((f"{title} — {name}", metrics))
     keys = ("accuracy", "macro_f1_score", "recall", "specificity",
             "applicability_macro_f1_score", "joint_state_accuracy")
     titles = ("Верные\nDIR", "Macro-F1\nDIR", "Полнота\nFORWARD",
               "Полнота\nREVERSE", "Macro-F1\nVALID", "Верное\nсостояние")
     fig, axes = plt.subplots(2, 2, figsize=(13.5, 10.5),
-                             gridspec_kw={"width_ratios": [6, 1], "height_ratios": [9, 6]})
+                             gridspec_kw={"width_ratios": [6, 1], "height_ratios": list(map(len, panels))})
     for i, rows in enumerate(panels):
         values = np.array([[metrics[key] * 100 for key in keys] for _, metrics in rows])
         mcc = np.array([[metrics["mcc"]] for _, metrics in rows])
@@ -938,19 +956,27 @@ def plot_fig10():
                         color="white" if values[row,col] > 65 else "black", fontsize=8)
             corr.text(0, row, f"{mcc[row,0]:.3f}", ha="center", va="center",
                       color="white" if abs(mcc[row,0]) > .6 else "black", fontsize=8)
-        ax.set_title(("Аналитические РНМ", "Нейромодели: фактическая инициализация → лучшая экспертная эпоха")[i], fontsize=10)
+        neural_title = ("Последние веса фазных нейромоделей на каждом этапе" if phase_root is not None
+                        else "Нейромодели: фактическая инициализация → лучшая экспертная эпоха")
+        ax.set_title(("Аналитические РНМ", neural_title)[i], fontsize=10)
     points = sum(row["points"] for row in analytic["grid_signature"].values())
     records = sum(row["records"] for row in analytic["grid_signature"].values())
-    fig.suptitle(f"Согласие с экспертом: {records} валидационных осциллограммы, {points:,} точек", fontsize=13)
+    fig.suptitle(f"Согласие с экспертом на {records} валидационных осциллограммах ({points:,} точек)", fontsize=13)
     fig.text(.32, .025,
         "Все доли — в %, MCC — от −1 до 1. n — число точек оценки направления.\n"
-        "DIR аналитических РНМ: совместная применимость; DIR ИИ: применимость эксперта.\n"
+        "DIR аналитических РНМ оценивается при совместной применимости, DIR ИИ — при применимости по эксперту.\n"
         "«Верное состояние» учитывает и VALID, и DIR на единой полной сетке.\n"
-        "Ограничение: 2 validation-записи имеют копии в train; итоговая независимая проверка не выполнена.", fontsize=9)
+        "Две записи валидационной выборки имеют копии в обучающей.", fontsize=9)
     fig.subplots_adjust(left=.32, right=.98, bottom=.12, top=.92, hspace=.35, wspace=.08)
-    save_fig("fig10_expert_evaluation_comparison.png")
+    if phase_root is not None:
+        output = phase_root / "ch05_expert_adaptation_comparison_phase.png"
+        fig.savefig(output, dpi=300)
+        print(f"[Готово] {output}", flush=True)
+    else:
+        save_fig("fig10_expert_evaluation_comparison.png")
     plt.close(fig)
-    plot_fig10_h123()
+    if phase_root is None:
+        plot_fig10_h123()
     return True
 
 
@@ -1060,6 +1086,11 @@ def plot_engineering_metrics() -> None:
     plt.close(fig)
 
 
+class _LowHistoryLookup(NamedTuple):
+    indices: np.ndarray
+    unavailable: np.ndarray
+
+
 def _record_spectral_cache(raw, provenance, basis, timebase, mode, version, ends,
                            startup_policy="full_context", shared_cache=None, phasor_backend="fft"):
     """Точные признаки обучения с переиспользованием одинаковых окон Фурье.
@@ -1067,15 +1098,14 @@ def _record_spectral_cache(raw, provenance, basis, timebase, mode, version, ends
     Только причинные окна, без изменения временной привязки/нормировки.
     Память ограничена одной осциллограммой; обучение этот путь не использует.
     """
-    from osc_tools.ml.phase5_contracts import periods_to_samples, spectral_positions
     from osc_tools.ml.spectral_features import SpectralFeatureBuilder, SpectralFeatureConfig
     builder = SpectralFeatureBuilder(SpectralFeatureConfig(version))
-    history = max(builder.config.low_periods, default=1)
-    total = periods_to_samples(history + timebase.window_periods, timebase.spp)
-    local_positions = np.asarray(spectral_positions(
-        total, timebase.spp, mode, history_periods=history,
-        stride_fraction=timebase.stride_fraction,
-    ))
+    total = builder.config.pdr_context_samples(timebase)
+    local_positions = np.asarray(builder.config.pdr_positions(timebase, mode))
+    # Глобальный кэш видит историю до начала окна модели. Закрываем её
+    # отдельно для фазных моделей, чтобы плотный расчёт совпадал с обучением.
+    unavailable = (builder.unavailable_low_history(local_positions, timebase.spp)
+                   if builder.config.phase_channels and builder.config.low_periods else None)
     positions = np.asarray(ends)[:, None] - total + 1 + local_positions[None, :]
     if startup_policy not in ("full_context", "early"):
         raise ValueError("Неизвестная политика начального контекста")
@@ -1094,7 +1124,8 @@ def _record_spectral_cache(raw, provenance, basis, timebase, mode, version, ends
             p[mask] = 0
             shared_cache[key] = (f, p)
         f, p = shared_cache[key]
-        return f, p, positions - (timebase.spp - 1)
+        indices = positions - (timebase.spp - 1)
+        return f, p, indices if unavailable is None else _LowHistoryLookup(indices, unavailable)
     unique, inverse = np.unique(positions, return_inverse=True)
     features, masks, metadata = builder.build(
         raw.T, timebase.spp, unique, voltage_basis=basis, channel_provenance=provenance,
@@ -1104,7 +1135,8 @@ def _record_spectral_cache(raw, provenance, basis, timebase, mode, version, ends
         np.asarray(metadata["feature_provenance"], dtype=np.int64), features.shape,
     ).copy()
     feature_provenance[masks] = 0
-    return features, feature_provenance, inverse.reshape(positions.shape)
+    indices = inverse.reshape(positions.shape)
+    return features, feature_provenance, indices if unavailable is None else _LowHistoryLookup(indices, unavailable)
 
 
 def _expert_state_track(valid, forward):
@@ -1120,6 +1152,10 @@ def _predict_cached(model, head, features, provenance, lookup, device, batch_siz
     if key not in cache:
         cache[key] = (torch.as_tensor(features, device=device), torch.as_tensor(provenance, device=device))
     f, p = cache[key]
+    unavailable = None
+    if isinstance(lookup, _LowHistoryLookup):
+        lookup, mask = lookup
+        unavailable = torch.as_tensor(mask, device=device)
     directions = np.empty(len(lookup), dtype=np.int8)
     probabilities = np.empty(len(lookup), dtype=np.float32)
     begin, step = 0, batch_size
@@ -1127,7 +1163,11 @@ def _predict_cached(model, head, features, provenance, lookup, device, batch_siz
         while begin < len(lookup):
             try:
                 indices = torch.as_tensor(lookup[begin:begin + step], device=device)
-                out = head(extract_backbone_features(model, {"features": f[indices], "provenance": p[indices]}, device))
+                batch_f, batch_p = f[indices], p[indices]
+                if unavailable is not None:
+                    batch_f.masked_fill_(unavailable, 0)
+                    batch_p.masked_fill_(unavailable, 0)
+                out = head(extract_backbone_features(model, {"features": batch_f, "provenance": batch_p}, device))
                 size = len(indices)
                 directions[begin:begin + size] = out["logits"].argmax(-1).cpu().numpy()
                 probabilities[begin:begin + size] = out["applicability_logit"].sigmoid().cpu().numpy().reshape(-1)
@@ -1155,6 +1195,7 @@ GALLERY_MAX_RECORDS = None  # F5: None — весь ручной архив; 1 �
 GALLERY_SKIP_EXISTING = True  # Переиспользовать проверенные предсказания каждой модели из NPZ.
 GALLERY_INCLUDE_H123 = True  # Добавить H123-D24 отдельной дорожкой к трём прежним моделям.
 GALLERY_MODEL_FOLDERS = None  # None: прежние три + H123. Либо список папок любых моделей с config.json и весами.
+GALLERY_RUN_PROFILE = "phase"  # F5: phase — четыре фазные expert-модели; legacy — GALLERY_MODEL_FOLDERS.
 
 
 def _gallery_checkpoint_paths(checkpoint=None, checkpoint_kind="latest"):
@@ -1195,7 +1236,8 @@ def build_expert_gallery(
     from scripts.phase5_experiments.evaluate_pdr_expert_holdout import _config_from_json, _sha256
     from scripts.phase5_experiments.run_phase5_pdr_training import _build_model, _imports
     from osc_tools.ml.dataset_registry import create_source
-    from osc_tools.ml.phase5_contracts import TimebaseContract, periods_to_samples
+    from osc_tools.ml.phase5_contracts import TimebaseContract
+    from osc_tools.ml.spectral_features import SpectralFeatureConfig
     from osc_tools.pdr.signal_analysis import derive_missing_currents, check_pdr_signal_sufficiency
     from osc_tools.pdr.expert_labels import read_comtrade_1999_ascii, _read_text
     from osc_tools.pdr.study import PDRStudyLabelStore
@@ -1216,6 +1258,8 @@ def build_expert_gallery(
         cfg_path = path.parent / "config.json"
         cfg = _config_from_json(cfg_path)
         model_id = cfg.temporal_mode + ("_h123_deep24" if cfg.model_preset == "h123_deep24" else "")
+        if SpectralFeatureConfig(cfg.feature_version).phase_channels:
+            model_id += "_phase"
         if model_id in models:
             model_id = path.parent.name
         if model_id in models:
@@ -1320,7 +1364,7 @@ def build_expert_gallery(
                 raw, channel_prov = derive_missing_currents(raw, channel_prov)
                 if raw.shape[1] != rec.n_samples:
                     raise ValueError(f"Длина источника и COMTRADE различается: {stem}")
-                first = (tb.spp - 1 if startup_policy == "early" else periods_to_samples(20, tb.spp) - 1)
+                first = tb.spp - 1
                 ends = np.arange(first, rec.n_samples, inference_stride, dtype=np.int64)
                 if not check_pdr_signal_sufficiency(channel_prov, basis).can_run_phase_pdr:
                     ends = ends[:0]
@@ -1334,9 +1378,7 @@ def build_expert_gallery(
                 cache_changed = False
                 for mode, (cfg, model, head, model_meta) in models.items():
                     if startup_policy == "full_context":
-                        from osc_tools.ml.spectral_features import SpectralFeatureConfig
-                        history = max(SpectralFeatureConfig(cfg.feature_version).low_periods, default=1)
-                        first = periods_to_samples(history + tb.window_periods, tb.spp) - 1
+                        first = SpectralFeatureConfig(cfg.feature_version).pdr_context_samples(tb) - 1
                         ends = np.arange(first, rec.n_samples, inference_stride, dtype=np.int64)
                         if not check_pdr_signal_sufficiency(channel_prov, basis).can_run_phase_pdr:
                             ends = ends[:0]
@@ -1420,10 +1462,9 @@ def build_expert_gallery(
                     loc="upper center", bbox_to_anchor=(.5, -.08), ncol=4, fontsize=9)
                 axes[0].set_title(f"{stem} | {row.status} | {split} | ИИ: шаг {inference_stride}; контекст {startup_policy}")
                 if startup_policy == "early":
-                    from osc_tools.ml.spectral_features import SpectralFeatureConfig
                     for idx, (cfg, *_) in enumerate(models.values()):
-                        history = max(SpectralFeatureConfig(cfg.feature_version).low_periods, default=1)
-                        axes[2].axvspan(t[0], min(t[-1], t[0] + (history + tb.window_periods) / tb.network_frequency_hz),
+                        context = SpectralFeatureConfig(cfg.feature_version).pdr_context_samples(tb)
+                        axes[2].axvspan(t[0], min(t[-1], t[0] + context / tb.sampling_rate_hz),
                                        ymin=1-(2+idx)/len(tracks), ymax=1-(1+idx)/len(tracks),
                                        facecolor="none", edgecolor="#777777", hatch="//", linewidth=0)
                     axes[0].text(.01, .96, "Штриховка ИИ: неполная предыстория, режим не был включён в обучение",
@@ -1462,7 +1503,19 @@ def plot_fig11():
 if __name__ == "__main__":
     # F5/без аргументов: только галерея; рисунки статьи не перезаписываются.
     if len(sys.argv) == 1:
-        build_expert_gallery(checkpoint_kind=GALLERY_CHECKPOINT_KIND, startup_policy=GALLERY_STARTUP_POLICY,
+        checkpoints, output_dir = None, None
+        checkpoint_kind = GALLERY_CHECKPOINT_KIND
+        if GALLERY_RUN_PROFILE == "phase":
+            from scripts.phase5_experiments.evaluate_pdr_expert_holdout import PHASE_MODEL_RUNS
+            checkpoint_kind = "latest"
+            checkpoints = [PROJECT_ROOT / folder / "latest_checkpoint.pt" for name, folder in PHASE_MODEL_RUNS.items()
+                           if name.startswith("expert_")]
+            root = "pdr_expert_gallery_phase" if GALLERY_MAX_RECORDS is None else "pdr_expert_gallery_phase_smoke"
+            output_dir = PROJECT_ROOT / "data/phase5" / root
+        elif GALLERY_RUN_PROFILE != "legacy":
+            raise ValueError("GALLERY_RUN_PROFILE: phase или legacy")
+        build_expert_gallery(checkpoints, output_dir=output_dir,
+                             checkpoint_kind=checkpoint_kind, startup_policy=GALLERY_STARTUP_POLICY,
                              inference_stride=GALLERY_INFERENCE_STRIDE, batch_size=GALLERY_BATCH_SIZE,
                              device=GALLERY_DEVICE, phasor_backend=GALLERY_PHASOR_BACKEND,
                              max_records=GALLERY_MAX_RECORDS, resume=GALLERY_SKIP_EXISTING)

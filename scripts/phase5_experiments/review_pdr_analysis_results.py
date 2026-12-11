@@ -1069,7 +1069,8 @@ def main() -> int:
 
 def build_engineering_review(*, scope: str, output_root: Path, gallery_root: Path,
                              rtds_root: Path, config=None, resume: bool = True,
-                             max_records: int | None = None, bootstrap_repeats: int = 2000) -> dict:
+                             max_records: int | None = None, bootstrap_repeats: int = 2000,
+                             latest_only: bool = False) -> dict:
     """CPU-аудит плотных сохранённых ответов: без запуска нейросетей/Фурье.
 
     Возобновление по целой записи; в кэше находятся только метрики и события.
@@ -1159,6 +1160,9 @@ def build_engineering_review(*, scope: str, output_root: Path, gallery_root: Pat
                 cfg_path, source = path, "rtds"
                 selected = tuple(sorted(set(meta["fingerprint"]["algorithm_params"]) |
                     set(meta["fingerprint"]["models"]) | set(meta["additional_algorithm_ids"])))
+                if latest_only:
+                    selected = tuple(name for name in selected
+                                     if not (name.startswith("nn_") and name.endswith("_best")))
                 if model_set is not None and model_set != selected:
                     raise ValueError("RTDS не закончен: различается состав алгоритмов")
                 model_set = selected
@@ -1172,7 +1176,8 @@ def build_engineering_review(*, scope: str, output_root: Path, gallery_root: Pat
                     if digest(reference.with_suffix(suffix)) != meta["augmentation_fingerprint"][key]:
                         raise ValueError(f"Эксперт RTDS изменён: сначала обновите дополненные COMTRADE {path}")
                 inputs = {"meta": digest(meta_path), **meta["output_hashes"]}
-            request = json.loads(json.dumps({"inputs": inputs, "code": code, "config": asdict(cfg)}))
+            request = json.loads(json.dumps({"inputs": inputs, "code": code, "config": asdict(cfg),
+                                             "latest_only": latest_only}))
             cache = output_root / "records" / f"{source}__{path.stem}.json"
             previous = json.loads(cache.read_text(encoding="utf-8")) if resume and cache.exists() else {}
             if previous.get("request") == request:
@@ -1193,11 +1198,10 @@ def build_engineering_review(*, scope: str, output_root: Path, gallery_root: Pat
                         "cluster": cluster, "algorithm": algorithm,
                         "metrics": temporal_metrics(truth, pred, rec.sample_rate_hz, config=cfg, startup_samples=first)})
                 if scope == "rtds":
-                    allowed = set(meta["fingerprint"]["algorithm_params"]) | set(meta["fingerprint"]["models"]) | set(meta["additional_algorithm_ids"])
                     for section in (1,2):
                         prefix = f"S{section}__"
                         truth = np.where(rec.digital[prefix+"expert__VALID"], rec.digital[prefix+"expert__FWD"], -1).astype(np.int8)
-                        for algorithm in sorted(allowed):
+                        for algorithm in selected:
                             name = prefix+algorithm+"__FWD"
                             pred = np.where(rec.digital[prefix+algorithm+"__VALID"], rec.digital[name], -1).astype(np.int8)
                             add(algorithm, section, truth, pred, first_fourier, path.stem)
@@ -1434,9 +1438,9 @@ def run_manual() -> None:
     # F5 без аргументов: только новые метрики, без инференса и изменения статьи.
     ACTION = "engineering"  # engineering: плотные ответы; legacy: прежний массовый статистический аудит.
     SCOPES = ("rtds", "expert")  # Можно оставить один источник; expert — только validation.
-    OUTPUT_ROOT = PROJECT_ROOT / "data/phase5/pdr_engineering_review"
-    GALLERY_ROOT = PROJECT_ROOT / "data/phase5/pdr_expert_gallery"
-    RTDS_ROOT = PROJECT_ROOT / "data/phase5/pdr_rtds_review_h123"
+    OUTPUT_ROOT = PROJECT_ROOT / "data/phase5/pdr_engineering_review_phase"  # Отдельные сводки фазной серии.
+    GALLERY_ROOT = PROJECT_ROOT / "data/phase5/pdr_expert_gallery_phase"  # Полная плотная галерея с фазными весами.
+    RTDS_ROOT = PROJECT_ROOT / "data/phase5/pdr_rtds_review_phase"  # Полный дополненный архив RTDS.
     MAX_RECORDS = None  # None: весь набор; 1: проба в отдельной подпапке smoke.
     RESUME = True  # Повторно использовать метрики при неизменности входов, кода и параметров.
     BOOTSTRAP_REPEATS = 2000  # Повторы по целым группам записей; 0 отключает интервалы.
@@ -1452,7 +1456,7 @@ def run_manual() -> None:
         for scope in SCOPES:
             build_engineering_review(scope=scope, output_root=OUTPUT_ROOT, gallery_root=GALLERY_ROOT,
                 rtds_root=RTDS_ROOT, config=config, resume=RESUME, max_records=MAX_RECORDS,
-                bootstrap_repeats=BOOTSTRAP_REPEATS)
+                bootstrap_repeats=BOOTSTRAP_REPEATS, latest_only=True)
         return
     if ACTION != "legacy":
         raise ValueError("ACTION: engineering или legacy")

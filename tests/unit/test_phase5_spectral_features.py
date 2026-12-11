@@ -50,6 +50,47 @@ def test_h123_is_exact_subset_of_b_without_low_frequency_windows():
     assert meta["feature_contract"] == "feature_contract_v2_b_h123"
 
 
+def test_phase_contracts_use_six_channels_and_mask_unavailable_subharmonics() -> None:
+    from osc_tools.ml.phase5_contracts import TimebaseContract
+
+    spp = 30  # T/8 округляется до 4 отсчётов, lp10 всё равно должен попасть в последний токен.
+    timebase = TimebaseContract.create(1500, 50)
+    cfg = SpectralFeatureConfig("B_PHASE")
+    builder = SpectralFeatureBuilder(cfg)
+    positions = cfg.pdr_positions(timebase, "sequence_1_8")
+    assert (positions[0], positions[-1]) == (spp - 1, 10 * spp - 1)
+    t = np.arange(10 * spp) / spp
+    raw = np.tile(_balanced_raw(spp), (10, 1))
+    raw[:, 0] += 0.2 * np.cos(2 * np.pi * t / 10)
+    features, masks, meta = builder.build(raw, spp, positions)
+    assert features.shape == (len(positions), 156)
+    assert builder.schema.groups[:12:2] == ("IA", "IB", "IC", "UA", "UB", "UC")
+    low = builder.schema.names.index("IA_lp10_magnitude")
+    assert np.all(features[:-1, low:low + 2] == 0)
+    assert masks[:-1, low:low + 2].all()
+    assert not masks[-1, low:low + 2].any()
+    assert features[-1, low] == pytest.approx(0.2)
+    assert meta["feature_provenance"][low] == 1
+    short = SpectralFeatureBuilder(SpectralFeatureConfig("B_PHASE_H123"))
+    assert short.schema.names == builder.schema.names[:36]
+    assert short.config.pdr_context_samples(timebase) == 10 * spp
+
+
+def test_phase_contract_recovers_equivalent_phase_voltages_from_two_lines() -> None:
+    from osc_tools.features.phasor import calculate_linear_voltages
+
+    raw = _balanced_raw()
+    line = raw.copy()
+    line[:, 4:7] = np.column_stack(calculate_linear_voltages(*raw[:, 4:7].T))
+    line[:, 5] = np.nan
+    builder = SpectralFeatureBuilder(SpectralFeatureConfig("B_PHASE_H123"))
+    phase, _, _ = builder.build(raw, 32)
+    derived, mask, meta = builder.build(line, 32, voltage_basis="line")
+    assert not mask[0, :12].any()
+    np.testing.assert_allclose(derived[0, :12], phase[0, :12], atol=5e-7)
+    assert meta["feature_provenance"][:12] == [1] * 6 + [2] * 6
+
+
 def test_version_b_has_only_symmetric_features_and_masks_unavailable_harmonics() -> None:
     builder = SpectralFeatureBuilder(SpectralFeatureConfig("B"))
     features, mask, metadata = builder.build(_balanced_raw(12), spp=12)
