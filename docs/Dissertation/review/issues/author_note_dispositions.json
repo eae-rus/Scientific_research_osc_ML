@@ -1828,36 +1828,36 @@
   },
   "manuscript/chapters/ch05_ml_adaptive_algorithms/sec04_expert_reference.tex#2": {
     "text_sha256": "d971477b7bf0c03b6bf0a480d64419532f810b2bf518137e153bc8613bc17a11",
-    "status": "DECISION_RECORDED",
+    "status": "AUTHOR_ACCEPTED",
     "implementation_status": "deferred",
     "response_ru": "Увеличение ручной выборки оставлено возможным продолжением. Существующие числа разметки не увеличивались и новый этап не объявлялся выполненным.",
     "section_label": "sec:ch5_expert_reference",
-    "author_acceptance": "pending",
-    "suppress_in_review": false,
-    "decision": "D06-006, per-note audit 2026-11-10",
-    "display": "ответ проверен 10.11; состояние исполнения ниже"
+    "author_acceptance": "accepted",
+    "suppress_in_review": true,
+    "decision": "Автор закрыл примечание 11.12.2026.",
+    "display": "закрыто автором; сохранено в истории"
   },
   "manuscript/chapters/ch05_ml_adaptive_algorithms/sec04_expert_reference.tex#3": {
     "text_sha256": "dca0c05d5c9a662b7790bec28bab39e97707a32e119ad33c7d5e400a8bd8d363",
-    "status": "DECISION_RECORDED",
+    "status": "AUTHOR_ACCEPTED",
     "implementation_status": "implemented",
     "response_ru": "В определении каппы приведён пример с частым прямым направлением. Базовый уровень совпадения определяется по частотам состояний первого и второго просмотров. Правило расчёта по файлам и число 172 сохранены.",
     "section_label": "sec:ch5_expert_reference",
-    "author_acceptance": "pending",
-    "suppress_in_review": false,
-    "decision": "D06-006, per-note audit 2026-11-10",
-    "display": "ответ проверен 10.11; состояние исполнения ниже"
+    "author_acceptance": "accepted",
+    "suppress_in_review": true,
+    "decision": "Автор закрыл примечание 11.12.2026.",
+    "display": "закрыто автором; сохранено в истории"
   },
   "manuscript/chapters/ch05_ml_adaptive_algorithms/sec04_expert_reference.tex#4": {
     "text_sha256": "d75fc868d3c96da98f7cb32935860f3551b9a2b3a10940c328decade1d3ad5fa",
-    "status": "DECISION_RECORDED",
+    "status": "AUTHOR_ACCEPTED",
     "implementation_status": "implemented",
     "response_ru": "Из научного текста убрано упоминание третьего просмотра. После таблицы оставлены результаты двух просмотров и инженерный смысл обнаруженных расхождений.",
     "section_label": "sec:ch5_expert_reference",
-    "author_acceptance": "pending",
-    "suppress_in_review": false,
-    "decision": "D06-006, per-note audit 2026-11-10",
-    "display": "ответ проверен 10.11; состояние исполнения ниже"
+    "author_acceptance": "accepted",
+    "suppress_in_review": true,
+    "decision": "Автор закрыл примечание 11.12.2026.",
+    "display": "закрыто автором; сохранено в истории"
   },
   "manuscript/chapters/ch05_ml_adaptive_algorithms/sec04_expert_reference.tex#5": {
     "text_sha256": "ecae521040b35e85b3f70e56ba517460825f238b9a4362abdba9e91835cf2c8b",
@@ -1872,22 +1872,25 @@
   },
   "manuscript/chapters/ch05_ml_adaptive_algorithms/sec04_expert_reference.tex#6": {
     "text_sha256": "fd42fe5441cf771b14f369978c5a32918813dca7d46410136704bf558ef8f1c7",
-    "status": "DECISION_RECORDED",
+    "status": "AUTHOR_ACCEPTED",
     "implementation_status": "partial",
     "response_ru": "Переходный интервал сохранён как условие обучения, а при инженерной проверке он оценивается отдельно. Неподготовленные физические выводы о границах метки не заменены автоматическим правилом; окончательный разбор остаётся открытым.",
     "section_label": "sec:ch5_expert_reference",
-    "author_acceptance": "pending",
-    "suppress_in_review": false,
-    "decision": "D06-006, per-note audit 2026-11-10",
-    "display": "ответ проверен 10.11; состояние исполнения ниже"
+    "author_acceptance": "accepted",
+    "suppress_in_review": true,
+    "decision": "Автор закрыл примечание 11.12.2026.",
+    "display": "закрыто автором; сохранено в истории"
   },
   "manuscript/chapters/ch05_ml_adaptive_algorithms/sec05_engineering_verification.tex#1": {
     "text_sha256": "09ac1da878fd2f3531eb1f0b1ac5ceed9a4569aa63863436650b28f5ad153fcb",
-    "status": "REVIEWED",
-    "decision": "D06-006: новое замечание оставлено для вычитки.",
+    "status": "AUTHOR_ACCEPTED",
+    "decision": "Автор закрыл примечание 11.12.2026.",
     "implementation_status": "implemented",
     "response_ru": "Вводный абзац теперь прямо называет длительность ошибок, лишние переключения и реакцию на смену режима. Последствие длительной ошибочной блокировки раскрыто через работу БАВР.",
-    "section_label": "sec:ch5_engineering_verification"
+    "section_label": "sec:ch5_engineering_verification",
+    "author_acceptance": "accepted",
+    "suppress_in_review": true,
+    "display": "закрыто автором; сохранено в истории"
   },
   "manuscript/chapters/ch05_ml_adaptive_algorithms/sec05_engineering_verification.tex#2": {
     "text_sha256": "05ef1c5d90de7dc367e58c29c6c2c4bd8f939e46688830975cbc855af483ff16",
@@ -1946,14 +1949,14 @@
   },
   "manuscript/chapters/ch05_ml_adaptive_algorithms/sec06_first_results.tex#3": {
     "text_sha256": "116cd606687fed66e3b2325c3b05aac98e97fec5352a07da52edc18e9724deb9",
-    "status": "DECISION_RECORDED",
+    "status": "AUTHOR_ACCEPTED",
     "implementation_status": "partial",
     "response_ru": "В F03-002 A переработан подраздел о малых токах. Пояснено, как запись попадает в группу, что означают обе доли на рисунке и как по осциллограмме проверить роль порога. Последующие рисунки и подраздел о попарном согласии остаются на вычитку.",
-    "section_label": "sec:ch5_first_results",
-    "author_acceptance": "pending",
-    "suppress_in_review": false,
-    "decision": "D06-006, per-note audit 2026-11-10",
-    "display": "ответ проверен 10.11; состояние исполнения ниже"
+    "section_label": "sec:ch5_low_current_audit",
+    "author_acceptance": "accepted",
+    "suppress_in_review": true,
+    "decision": "Автор закрыл примечание 11.12.2026.",
+    "display": "закрыто автором; сохранено в истории"
   },
   "manuscript/chapters/ch05_ml_adaptive_algorithms/sec06_first_results.tex#4": {
     "text_sha256": "149ddea03c2c2cc075531964dcbfc36e78529feece4c2e11852cbdbc2369ea65",
