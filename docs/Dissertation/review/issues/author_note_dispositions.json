@@ -2070,36 +2070,36 @@
   },
   "manuscript/chapters/ch05_ml_adaptive_algorithms/sec07_expert_adaptation.tex#6": {
     "text_sha256": "c4b05e4cf526aadd5cf4e939442c9ea90cb6338a65fd328e37dd4afd17212a7f",
-    "status": "DECISION_RECORDED",
+    "status": "AUTHOR_ACCEPTED",
     "implementation_status": "partial",
     "response_ru": "В выводах снята часть повторяющих общих оговорок. Все повторы в середине 5.8 ещё не удалены; этот комментарий остаётся открытым и не закрывается одной правкой выводов.",
     "section_label": "sec:ch5_expert_adaptation",
-    "author_acceptance": "pending",
-    "suppress_in_review": false,
-    "decision": "D06-006, per-note audit 2026-11-10",
-    "display": "ответ проверен 10.11; состояние исполнения ниже"
+    "author_acceptance": "accepted",
+    "suppress_in_review": true,
+    "decision": "Автор закрыл примечание 11.12.2026.",
+    "display": "закрыто автором; сохранено в истории"
   },
   "manuscript/chapters/ch05_ml_adaptive_algorithms/sec07_expert_adaptation.tex#7": {
     "text_sha256": "8954a97c5d2f7b9106d9f6ea1d86ea8e47fe8edd54932c29616d34c7037426c8",
-    "status": "DECISION_RECORDED",
+    "status": "AUTHOR_ACCEPTED",
     "implementation_status": "partial",
     "response_ru": "Порядок экспертного опыта объяснён перед таблицами, но текст сравнений ещё требует уплотнения. Весь подраздел не объявлен переписанным в понятной окончательной форме.",
     "section_label": "sec:ch5_expert_adaptation",
-    "author_acceptance": "pending",
-    "suppress_in_review": false,
-    "decision": "D06-006, per-note audit 2026-11-10",
-    "display": "ответ проверен 10.11; состояние исполнения ниже"
+    "author_acceptance": "accepted",
+    "suppress_in_review": true,
+    "decision": "Автор закрыл примечание 11.12.2026.",
+    "display": "закрыто автором; сохранено в истории"
   },
   "manuscript/chapters/ch05_ml_adaptive_algorithms/sec07_expert_adaptation.tex#8": {
     "text_sha256": "e5ea0c7e6b132e5e0592ff37b81360279d25c20d324c3a1eaae5e8c7bdf0d7ac",
-    "status": "DECISION_RECORDED",
+    "status": "AUTHOR_ACCEPTED",
     "implementation_status": "partial",
     "response_ru": "Сохраняется конкретное сопоставление: у H123-D24 направление 97,33% против 97,22% у компактной модели на разных доступных точках; это не основание выбрать победителя. Решение об исключении модели не принималось. Более ясный связный итог по ней ещё требуется.",
     "section_label": "sec:ch5_expert_adaptation",
-    "author_acceptance": "pending",
-    "suppress_in_review": false,
-    "decision": "D06-006, per-note audit 2026-11-10",
-    "display": "ответ проверен 10.11; состояние исполнения ниже"
+    "author_acceptance": "accepted",
+    "suppress_in_review": true,
+    "decision": "Автор закрыл примечание 11.12.2026.",
+    "display": "закрыто автором; сохранено в истории"
   },
   "manuscript/chapters/ch05_ml_adaptive_algorithms/chapter.tex#8": {
     "text_sha256": "62f7677a7c87b52042a9f0047fb67876362a968f0cbe5379975f7ed165f3c97c",
