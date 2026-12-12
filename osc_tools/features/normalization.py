@@ -13,6 +13,7 @@ from tqdm import tqdm # Для визуализации прогресса
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
 sys.path.append(ROOT_DIR)
 
+from osc_tools.data_management.channel_phases import has_phase_conflict
 from osc_tools.data_management.comtrade_processing import ReadComtrade
 
 VOLTAGE_T1_S = 20 * np.sqrt(2)
@@ -34,6 +35,7 @@ NOISE_FACTOR = 1.5 # Коэффициент для сравнения m1 и mx (
 # ?1 - A non-standard sensor, the secondary values are too small, but the primary values are normal.
 # ?2 - A large proportion of higher harmonics, the signal is highly distorted and it is difficult to judge the nominal value.
 # ?3 - Probably there is no transformation coefficient (secondary values are too large)
+# ?4 (phase_check) - The phase in the channel name conflicts with the CFG phase field.
 
 class CreateNormOsc:
     def __init__(self,
@@ -169,6 +171,7 @@ class CreateNormOsc:
                 f'{i}Iz_PS': [], f'{i}Iz_base': [], f'{i}Iz_h1': [], f'{i}Iz_hx': []
             })
         result_cols.update({'dId_PS': [], 'dId_base': [], 'dId_h1': []})
+        result_cols['phase_check'] = []
         return result_cols
     
     def generate_all_features(self, bus = 6):
@@ -472,7 +475,7 @@ class CreateNormOsc:
 
     def normalization(self, bus = 6):     
         unread = []
-        result_df = pl.DataFrame(self.result_cols)
+        results = [pl.DataFrame(self.result_cols)]
         for file in tqdm(self.osc_files):
             name_osc = file[:-4]
             existing_row_for_osc = pl.DataFrame() # Пустой DataFrame по умолчанию
@@ -524,14 +527,18 @@ class CreateNormOsc:
                 hx_df = pl.DataFrame([dict(zip(current_features, hx))])
                 
                 result = self.analyze(file, h1_df, hx_df, coef_p_s, existing_row=existing_row_for_osc)
-                result_df = pl.concat([result_df, result], how='vertical')
+                phase_conflict = any(
+                    has_phase_conflict(channel.name, channel.ph)
+                    for channel in (*raw_date.cfg.analog_channels, *raw_date.cfg.status_channels)
+                )
+                results.append(result.with_columns(pl.lit('?4' if phase_conflict else '').alias('phase_check')))
             except:
                 # TODO: написать разбор более обширный, ибо ошибки могут быть разные.
                 unread.append(file)
                 continue
 
 
-        result_df.write_csv('normalization/norm.csv')
+        pl.concat(results, how='diagonal_relaxed').write_csv('normalization/norm.csv')
     
     def merge_normalization_files(
         input_paths_or_folder: Union[str, List[str]],

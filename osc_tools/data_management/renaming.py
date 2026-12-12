@@ -4,6 +4,8 @@ import re
 from collections import Counter
 from tqdm import tqdm
 
+from osc_tools.data_management.channel_phases import phase_field_from_name
+
 # Этот файл будет содержать функции для работы с именами сигналов в файлах осциллограмм,
 # включая поиск, переименование и разрешение конфликтов.
 
@@ -152,6 +154,9 @@ def rename_analog_signals(source_dir: str, csv_dir: str, encoding: str = 'utf8',
                                 signal_name = name + ' | phase:' + phase # создание комбинированного имени сигнала
                                 if signal_name in code_map:
                                     analog_signal[1] = code_map[signal_name]
+                                    analog_signal[2] = phase_field_from_name(
+                                        analog_signal[1], analog_signal[2]
+                                    )
                                     lines[2 + i] = ','.join(analog_signal)
 
                     with open(file_path, 'w', encoding='utf-8') as file_content:
@@ -203,6 +208,10 @@ def rename_digital_signals(source_dir: str, csv_dir: str, encoding: str = 'utf8'
                                 signal_name = digital_signal[1] # получение имени
                                 if signal_name in code_map:
                                     digital_signal[1] = code_map[signal_name]
+                                    if len(digital_signal) >= 5:
+                                        digital_signal[2] = phase_field_from_name(
+                                            digital_signal[1], digital_signal[2]
+                                        )
                                     lines[2 + count_analog_signals + i] = ','.join(digital_signal)
 
                     with open(file_path, 'w', encoding='utf-8') as file_content:
