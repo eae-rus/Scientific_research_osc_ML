@@ -11,6 +11,8 @@ import tempfile
 
 def call_industry(project: Path, python: Path, action: str, **payload):
     timeout = 1800 if action in ("parse", "inspect_pdf") else 600
+    if action == "parse" and os.getenv("PGIA_BACKEND") == "local":
+        timeout = int(os.getenv("PGIA_DOCUMENT_TIMEOUT", "14400"))
     with subprocess.Popen(
         [str(python), "-B", str(Path(__file__).resolve()), str(project), action],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -60,6 +62,7 @@ def _process(project, action, job):
     from parsing.extract import DocumentChunk, extract_document, prepare_chunks
     from utils import validate
 
+    local = os.getenv("PGIA_BACKEND") == "local"
     parse_system = "v2" if (project / "parsing" / "v2.py").is_file() else "tool_assisted"
     if action == "probe":
         paths = [
@@ -74,11 +77,22 @@ def _process(project, action, job):
         revision = hashlib.sha256()
         for path in files:
             revision.update(hashlib.sha256(path.read_bytes()).digest())
+        if local:
+            from llm import AGENT_SETTINGS, LOCAL
+            from local_llm import verify_server
+
+            if not LOCAL:
+                raise RuntimeError("The parser did not select the local backend")
+            verify_server()
+            revision.update((project / "local_llm.py").read_bytes())
+            revision.update((sys.version + json.dumps(AGENT_SETTINGS, sort_keys=True)).encode())
+            return {"model": DEFAULT_MODEL, "revision": revision.hexdigest(),
+                    "parse_system": parse_system, "configured": True, "backend": "local"}
         endpoint = os.environ.get("QWEN_ENDPOINT", "")
         revision.update((sys.version + DEFAULT_MODEL + endpoint).encode())
         return {
             "model": DEFAULT_MODEL, "revision": revision.hexdigest(), "parse_system": parse_system,
-            "configured": bool(endpoint and os.environ.get("QWEN_API_KEY")),
+            "configured": bool(endpoint and os.environ.get("QWEN_API_KEY")), "backend": "api",
         }
 
     document_id = job["document_id"]
@@ -90,6 +104,11 @@ def _process(project, action, job):
             source_id=document_id, trace_id=document_id, model=DEFAULT_MODEL,
             system_version="word_reports.classify.v1", max_tokens=64,
         )
+        # Qwen4 may wrap a valid decision in a Markdown code block.
+        if local:
+            lines = raw.strip().splitlines()
+            if len(lines) >= 3 and lines[0].lower() in ("```json", "```") and lines[-1] == "```":
+                raw = "\n".join(lines[1:-1])
         try:
             decision = json.loads(raw)["decision"]
         except (ValueError, KeyError, TypeError):
@@ -104,10 +123,11 @@ def _process(project, action, job):
     extraction_warnings = []
     try:
         with tempfile.TemporaryDirectory(dir=job["work_dir"], prefix="word-") as work_dir:
+            # Match the golden v2 page boundaries for local citation indices.
+            options = {"split_pages": True} if local and system == "v2" else {}
             if path.suffix.lower() == ".pdf":
-                extracted = extract_document(str(path), document_id, work_dir, warnings=extraction_warnings)
-            else:
-                extracted = extract_document(str(path), document_id, work_dir)
+                options["warnings"] = extraction_warnings
+            extracted = extract_document(str(path), document_id, work_dir, **options)
     except (OSError, RuntimeError, subprocess.SubprocessError):
         if path.suffix.lower() != ".doc":
             raise
@@ -147,7 +167,9 @@ def _worker():
         message = str(exc)
         response = {
             "error": f"{type(exc).__name__}: {message}",
-            "api_error": message.startswith(("Qwen API", "QWEN_ENDPOINT", "QWEN_API_KEY")),
+            "api_error": type(exc).__name__ == "LocalServerError" or message.startswith(
+                ("Qwen API", "QWEN_ENDPOINT", "QWEN_API_KEY")
+            ),
         }
     print(json.dumps(response))
 

@@ -3,8 +3,9 @@
 import argparse
 import json
 import os
-from pathlib import Path
 import sys
+from contextlib import nullcontext
+from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT))
@@ -17,7 +18,7 @@ from osc_tools.corpus.word_report_log import report_statistics  # noqa: E402
 
 EXAMPLE_ROOT = PROJECT / "Вордовские файлы, примеры"
 # SOURCE_ROOT = EXAMPLE_ROOT
-SOURCE_ROOT = SOURCE_ROOT = Path(r"D:\DataSet\_ALL_OSC_110+kV v2\110_")
+SOURCE_ROOT = Path(r"D:\DataSet\_ALL_OSC_110+kV v2\110_")
 YEARS = ()  # Например ("2025",). Пустой кортеж означает все годы.
 # YEARS = ("2007", "2019")  # Например ("2007", "2019"). Пустой кортеж означает все годы.
 OUTPUT_ROOT = PROJECT / "private/phase6/word_reports"
@@ -41,7 +42,19 @@ if __name__ == "__main__":
     mode.add_argument("--stop", action="store_true", help="Попросить прогон остановиться после текущего документа.")
     mode.add_argument("--stats", nargs="?", const="", metavar="CORPUS_DIRECTORY",
                       help="Вывести статистику запусков в JSON без вызова Qwen.")
+    mode.add_argument("--check-model", action="store_true", help="Check the model without reading the archive.")
+    cli.add_argument("--backend", choices=("api", "local"), default=os.getenv("PGIA_BACKEND", "api"),
+                     help="Use one local llama-server per batch or the configured API.")
+    cli.add_argument("--report-limit", type=int, default=REPORT_LIMIT, help="Limit new parses per run.")
+    cli.add_argument("--compact", action="store_true", help="Resolve citations from source chunk indices.")
+    cli.add_argument("--context", type=int, help="Total local context size in tokens.")
+    cli.add_argument("--cpu-moe-layers", type=int, help="Keep experts of the first N layers on CPU.")
     args = cli.parse_args()
+    if args.backend != "local" and (args.compact or args.context is not None or args.cpu_moe_layers is not None):
+        cli.error("Local options require --backend local")
+    if args.report_limit is not None and args.report_limit < 0:
+        cli.error("--report-limit must be non-negative")
+
     output = corpus_output(SOURCE_ROOT, OUTPUT_ROOT)
     if args.stats is not None:
         if args.stats:
@@ -68,18 +81,39 @@ if __name__ == "__main__":
         print_case_summary(add_case_summary(inventory))
         raise SystemExit(0)
     resume_inventory = args.resume or RESUME_FROM_INVENTORY
-    if resume_inventory:
-        if not RUN_QWEN:
-            cli.error("Для продолжения разбора установи RUN_QWEN = True.")
+    if resume_inventory and not RUN_QWEN and not args.check_model:
+        cli.error("Set RUN_QWEN = True to resume from the inventory")
 
-    seed = (
-        PROJECT / "docs/phase_discription/phase_6/case_registry.json"
-        if SOURCE_ROOT.resolve() == EXAMPLE_ROOT.resolve()
-        else None
-    )
-    run_word_reports(
-        SOURCE_ROOT, OUTPUT_ROOT, years=YEARS, seed_registry=seed, overrides=REPORT_DECISIONS,
-        run_qwen=RUN_QWEN, industry_project=INDUSTRY_PROJECT,
-        industry_python=INDUSTRY_PYTHON, review_limit=REVIEW_LIMIT,
-        report_limit=REPORT_LIMIT, resume_inventory=resume_inventory,
-    )
+    os.environ["PGIA_BACKEND"] = args.backend
+    server = nullcontext()
+    if args.backend == "local" and (RUN_QWEN or args.check_model):
+        sys.path.insert(0, str(INDUSTRY_PROJECT))
+        from local_llm import configure_local, managed_server
+
+        try:
+            configure_local(context=args.context, cpu_moe_layers=args.cpu_moe_layers, compact=args.compact)
+        except ValueError as exc:
+            cli.error(str(exc))
+        server = managed_server()
+
+    with server:
+        if args.check_model:
+            from osc_tools.corpus.industry_reports import call_industry
+
+            probe = call_industry(INDUSTRY_PROJECT, INDUSTRY_PYTHON, "probe")
+            if not probe.get("configured"):
+                cli.error(probe.get("error", "Check the API settings"))
+            print(json.dumps(probe, ensure_ascii=False, indent=2))
+            raise SystemExit(0)
+
+        seed = (
+            PROJECT / "docs/phase_discription/phase_6/case_registry.json"
+            if SOURCE_ROOT.resolve() == EXAMPLE_ROOT.resolve()
+            else None
+        )
+        run_word_reports(
+            SOURCE_ROOT, OUTPUT_ROOT, years=YEARS, seed_registry=seed, overrides=REPORT_DECISIONS,
+            run_qwen=RUN_QWEN, industry_project=INDUSTRY_PROJECT,
+            industry_python=INDUSTRY_PYTHON, review_limit=REVIEW_LIMIT,
+            report_limit=args.report_limit, resume_inventory=resume_inventory,
+        )
