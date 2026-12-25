@@ -9,14 +9,32 @@ import sys
 from uuid import uuid4
 
 
+def record_files(records, year=None):
+    files = sorted(records.glob("*.json"))
+    if year is None:
+        return files
+    if not re.fullmatch(r"[0-9]{4}", str(year)):
+        raise ValueError("Укажи год четырьмя цифрами или None для всех лет.")
+    manifest = records.parent / "run.json"
+    if not manifest.is_file():
+        raise FileNotFoundError(f"Для отбора по году нужен файл {manifest}")
+    documents = json.loads(manifest.read_bytes())["documents"]
+    ids = {
+        doc["document_id"] for doc in documents
+        if doc["path"].replace("\\", "/").startswith(f"{year}/")
+    }
+    return [path for path in files if path.stem in ids]
+
+
 class ReportChat:
-    def __init__(self, project, python, records, top_k=3, *, backend=None, api_model=None):
+    def __init__(self, project, python, records, top_k=3, *, backend=None, api_model=None, year=None):
         self.project = Path(project).resolve()
         self.python = Path(python).resolve()
         self.records = Path(records).resolve()
         self.top_k = top_k
         self.backend = backend
         self.api_model = api_model
+        self.year = year
         self.new_chat()
 
     def new_chat(self):
@@ -28,7 +46,7 @@ class ReportChat:
         if not question:
             raise ValueError("Введите вопрос.")
         payload = {
-            "question": question, "history": self.history, "top_k": self.top_k,
+            "question": question, "history": self.history, "top_k": self.top_k, "year": self.year,
             "source_id": f"{self.chat_id}-{len(self.history) + 1}",
         }
         env = os.environ.copy()
@@ -93,13 +111,16 @@ def _answer(records_path, payload):
     from qa.prompts import REFORMULATE_SYSTEM, V2_SYSTEM, qa_user_prompt
     from qa.retrieve import index_records
     from tools import abbreviation_expansions, query_incidents
-    from utils import load_records, require_valid
+    from utils import read_json, require_valid
 
     records_path = Path(records_path)
     if not records_path.is_dir():
         raise FileNotFoundError(f"Каталог records не найден: {records_path}")
-    records = load_records(str(records_path))
+    year = payload.get("year")
+    records = [read_json(str(path)) for path in record_files(records_path, year)]
     if not records:
+        if year is not None:
+            raise ValueError(f"В папке за {year} год нет готовых записей.")
         raise ValueError("В выбранном каталоге нет готовых записей.")
     question, _ = sanitize_question(payload["question"])
     if not question.strip():
