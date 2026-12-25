@@ -1416,10 +1416,10 @@ def run_manual() -> None:
     но с нулевого внутреннего индекса эпохи и новым optimizer/scheduler.
     """
     # Основной контракт опыта.
-    STAGE = "weak"                  # weak, затем expert
-    TEMPORAL_MODE = "sequence_1_8" # sequence_1_8, snapshot_2 или snapshot_5
+    STAGE = "expert"                  # weak, затем expert
+    TEMPORAL_MODE = "snapshot_5"    # sequence_1_8, snapshot_2 или snapshot_5
     LABEL_STRIDE_SAMPLES = 5        # основной; абляция 2 и 1
-    MODEL_PRESET = "small"          # small для трёх исходных; h123_deep24 — 24 слоя, h1–h3, режим snapshot_5.
+    MODEL_PRESET = "h123_deep24"          # small для трёх исходных; h123_deep24 — 24 слоя, h1–h3, режим snapshot_5.
     FEATURE_VERSION = "B_PHASE"    # B_PHASE: пофазный вход, 10T; B: прежние симметричные составляющие.
     SMOKE = False                    # True: одна пробная эпоха в отдельном каталоге; False: полный запуск.
     RESUME = False                   # True: продолжить latest_checkpoint.pt
