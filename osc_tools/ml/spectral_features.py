@@ -202,6 +202,9 @@ class SpectralFeatureBuilder:
     ) -> np.ndarray:
         """Спроецировать provenance физических каналов на feature schema."""
 
+        # РНМ: в следующем опыте проверить общий признак наличия для
+        # измеренных и восстановленных фазных величин. В обученных моделях
+        # DERIVED и MEASURED различаются, менять кодировку без проверки нельзя.
         current_ok = np.all(channels[:3] != int(ChannelProvenance.MISSING))
         voltage_ok = np.all(channels[4:7] != int(ChannelProvenance.MISSING))
         line_ok = np.count_nonzero(channels[4:7] != ChannelProvenance.MISSING) >= 2

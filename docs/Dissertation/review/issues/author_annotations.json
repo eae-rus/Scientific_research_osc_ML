@@ -3683,8 +3683,474 @@
       "implementation_status": "deferred",
       "last_seen_note_index": 4,
       "last_seen_file_sha256": "0a6c0ed95da1eeab3f0252ad227c588f5c8f8b91315969ae9426018a8db1cb44"
+    },
+    {
+      "id": "AA192",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec07_expert_adaptation.tex",
+      "original_text": "(Примечание автора: \"Расчётное происхождение этих величин отмечается при формировании входа\" - как? Где? Зачем?\nРазве модели это потом нужно и как-то используется?)",
+      "text_sha256": "a60741d03086b99bfc4aa04befdf755491572b30ad07eec77e529642517217c7",
+      "status": "REVIEWED",
+      "decision": "Вычитка e6f0559 / 657e3d7",
+      "response_ru": "В выполненном опыте код различает три состояния. Объединение измеренных и восстановленных величин отмечено в коде как вариант следующей проверки.",
+      "implementation_status": "implemented",
+      "author_replies": [
+        {
+          "text": "(Примечание автора: К примечаю выше - а зачем так?? Это наша проблем с недостаточностью данных. В реальности физический и расчётный\nМожно будет считать одним и тем же и просто требовать фазные сигнал. А здесь, мы делаем такое преобразование. Вот блин, плохо на самом деле,\nчто нейронки сейчас так работают... Оставь в их коде помети о том, что разделять \"измерение / расчёт\" скорее всего не нужно (для будущих разработок пометка),\nа там уже будем решать в будущем сами.\nА пока закрывай примечания, это и то, что выше, текст я немного переписал.)",
+          "sha256": "5bf0e04770b2c01c789a0966fe79c36f09d0120a72c7c0aab6d0d28baf9678c4"
+        }
+      ],
+      "author_acceptance": "accepted",
+      "suppress_in_review": true
+    },
+    {
+      "id": "AA193",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec07_expert_adaptation.tex",
+      "original_text": "(Примечание автора: Надо бы как-то красивее описать вот эти описания моделей.\nДа и слова \"срез\", наверное выкинуть стоит, и использовать что-то другое, более близкое\nк инженерной терминалогии из энергетки, а не IT. Вероятно модели стоит назватЬ, если\nдальше где-то используются в таблицах.)",
+      "text_sha256": "3a4a3f5b8232748bf1619bdde0760620b53c07379fe42f4ce89af98b0da64990",
+      "status": "REVIEWED",
+      "decision": "Вычитка e6f0559 / 657e3d7",
+      "response_ru": "Варианты определены по числу моментов расчёта спектра. Краткие обозначения сохранены в прежних таблицах.",
+      "implementation_status": "partial",
+      "author_replies": [
+        {
+          "text": "(Примечание автора: Ок, закрывай это примечание и то, что выше.)",
+          "sha256": "eeb2fd5334f090bb8783a249f6d69c64b32195fe0fb3bcc5985fb0ea14ba1031"
+        }
+      ],
+      "author_acceptance": "accepted",
+      "suppress_in_review": true
+    },
+    {
+      "id": "AA194",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec07_expert_adaptation.tex",
+      "original_text": "(Примечание автора: Вот не надо всяких \"приписать\", как-то не инженерно звучит что ли.\nнадо бы что-то из серии \"объяснить разницу...\")",
+      "text_sha256": "0f5484af8179fab5d882a1326eaeba2328f358255674a32432f82dbdc5b3d8ca",
+      "status": "REVIEWED",
+      "decision": "Вычитка e6f0559 / 657e3d7",
+      "response_ru": "Изменена формулировка о влиянии глубины.",
+      "implementation_status": "implemented",
+      "author_replies": [
+        {
+          "text": "(Примечание автора: Ок, закрывай это примечание и то, что выше.)",
+          "sha256": "eeb2fd5334f090bb8783a249f6d69c64b32195fe0fb3bcc5985fb0ea14ba1031"
+        }
+      ],
+      "author_acceptance": "accepted",
+      "suppress_in_review": true
+    },
+    {
+      "id": "AA195",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec07_expert_adaptation.tex",
+      "original_text": "(Примечание автора: Не очень понятно про сменяемы части... Я-то примерно помню,\nно вот читателю из вне, наверное прям совсем не понятно будет.\nИ стоит понятнее раскрыть \"запас до границы\".)",
+      "text_sha256": "2d273faa83980c6f823a157239c24de729d1375377051f7f05386e831c1563dd",
+      "status": "REVIEWED",
+      "decision": "Вычитка e6f0559 / 657e3d7",
+      "response_ru": "Пояснены обход записей по эпохам и запас относительно границы.",
+      "implementation_status": "implemented",
+      "author_replies": [
+        {
+          "text": "(Примечание автора: Ок, закрывай это примечание и то, что выше, правда немного поправил текст всё же.\nТок ты не соблюдаешь ширину в файле tex, когда правишь)",
+          "sha256": "05ccfef89ac308ae085957fe71a3de93ba4e7a018574af55cedca6e31f0ba9e3"
+        }
+      ],
+      "author_acceptance": "accepted",
+      "suppress_in_review": true
+    },
+    {
+      "id": "AA196",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec07_expert_adaptation.tex",
+      "original_text": "(Примечание автора: А зачем тут повторяться про аугментацию, вроде бы давно ещё говорил о ней\nи мол прост такая же везде и всё. Поэтому странно даже выглядит \"с вероятностью 0,5 выбиралось...\")",
+      "text_sha256": "2a9182811b86edd52f0e3e78e61eca3cd5e301567669588f1fe5bc606c4cc9b5",
+      "status": "REVIEWED",
+      "decision": "Вычитка e6f0559 / 657e3d7",
+      "response_ru": "Повторное описание преобразований сокращено.",
+      "implementation_status": "implemented",
+      "author_replies": [
+        {
+          "text": "(Примечание автора: Ок, закрывай это примечание и то, что выше, я сам поправил текст.)",
+          "sha256": "3273b0fd4147f513087e1c9919f6905dfdb3270b16dfe6a21d56bb17e653c972"
+        }
+      ],
+      "author_acceptance": "accepted",
+      "suppress_in_review": true
+    },
+    {
+      "id": "AA197",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec07_expert_adaptation.tex",
+      "original_text": "(Примечание автора: Можно бы где-то тут озвучить, что моделька работающая почти по всем точкам, \"последовательность\" - \nначинает явно переобучаться и её качество хуже, ибо заучивает данные, а не понимает.)",
+      "text_sha256": "d6ac92b610df5d3256004905e1285923bb882db0e8797be6fe70655ba0b40c90",
+      "status": "REVIEWED",
+      "decision": "Вычитка e6f0559 / 657e3d7",
+      "response_ru": "Снижение на проверке отмечено как признак возможного переобучения.",
+      "implementation_status": "implemented",
+      "author_replies": [
+        {
+          "text": "(Примечание автора: Ок, закрывай это примечание и то, что выше.)",
+          "sha256": "eeb2fd5334f090bb8783a249f6d69c64b32195fe0fb3bcc5985fb0ea14ba1031"
+        }
+      ],
+      "author_acceptance": "accepted",
+      "suppress_in_review": true
+    },
+    {
+      "id": "AA198",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec07_expert_adaptation.tex",
+      "original_text": "(Примечание автора: А сами по себе цифирки в тексте - ну такое себе, мы суть пытаемся описать, а не отчёт написать.\nЭто диссертация, а не таблица тех отчёта.)",
+      "text_sha256": "5b13e89e672d4ad3916ca155c0ed0017d71c01f8c6ca2edb15fb97fe48324fc0",
+      "status": "REVIEWED",
+      "decision": "Вычитка e6f0559 / 657e3d7",
+      "response_ru": "Числа оставлены в таблице и на графике, в тексте выделено различие вариантов.",
+      "implementation_status": "implemented",
+      "author_replies": [
+        {
+          "text": "(Примечание автора: Ок, закрывай это примечание и то, что выше.)",
+          "sha256": "eeb2fd5334f090bb8783a249f6d69c64b32195fe0fb3bcc5985fb0ea14ba1031"
+        }
+      ],
+      "author_acceptance": "accepted",
+      "suppress_in_review": true
+    },
+    {
+      "id": "AA199",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec07_expert_adaptation.tex",
+      "original_text": "(Примечание автора: Зачем приведена промежуточная? Если что-то делается, то хоть как-то стоит пояснять смысл)",
+      "text_sha256": "2e9292d0ec5c4b7701a028a2a613ddc73cea13f4c4485acc809a3e3a3e0f5f65",
+      "status": "REVIEWED",
+      "decision": "Вычитка e6f0559 / 657e3d7",
+      "response_ru": "Указано назначение промежуточной оценки.",
+      "implementation_status": "implemented",
+      "author_replies": [
+        {
+          "text": "(Примечание автора: Ок, закрывай это примечание и то, что выше.)",
+          "sha256": "eeb2fd5334f090bb8783a249f6d69c64b32195fe0fb3bcc5985fb0ea14ba1031"
+        }
+      ],
+      "author_acceptance": "accepted",
+      "suppress_in_review": true
+    },
+    {
+      "id": "AA200",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec07_expert_adaptation.tex",
+      "original_text": "(Примечание автора: Ну картинкой делать это как-то уж неудобно... Её видно плохо, названия длинные, их цифрами хотя бы.\nА вероятно вообще в приложение потом вынесу, да и пояснений бы к ней побольше, а то как-то вяло.\nВ общем, с подобными картинками в разделах выше старался бороться, ужимать и т.д.)",
+      "text_sha256": "4e5ed1db2d126b0edff15a1f81f084d5fbc9b04faa8998efbeee013b79f81378",
+      "status": "REVIEWED",
+      "decision": "Вычитка e6f0559 / 657e3d7",
+      "response_ru": "Вопрос переноса крупного рисунка в приложение оставлен открытым.",
+      "implementation_status": "implemented",
+      "author_replies": [
+        {
+          "text": "(Примечание автора: Оставим открытой задачу, ибо надо думать, что и как делать с такими картинками, вероятно перенесём в приложение.\nПока что они мне не нравятся в самой диссертации, как тут, так и в других местах. Но делать сейчас ничего не надо, прост пометь, что\nвопрос актуален и не решён.)",
+          "sha256": "5784a87c93b4be0bc79a201de002fd20202050d718efafaba3ec50a076b51302"
+        }
+      ]
+    },
+    {
+      "id": "AA201",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec07_expert_adaptation.tex",
+      "original_text": "(Примечание автора: Хмм... В 21 раз больше параметров, а выигрыши вроде бы не прям крутые.\nНадо будет как-то тут обыгрывать это, мол почему дальше её берём. Да и ведь мы прост исследуем пока, а не \nизобретаем прям сейчас РНМ...)",
+      "text_sha256": "3d0974381c48a1a4433da3ed6eba715e07d8bb8195c08ccc717555d937f9d345",
+      "status": "REVIEWED",
+      "decision": "Вычитка e6f0559 / 657e3d7",
+      "response_ru": "Разделены число параметров и объём вычислений. Обоснован выбор двух вариантов для дальнейшей проверки.",
+      "implementation_status": "implemented",
+      "author_replies": [
+        {
+          "text": "(Примечание автора: Ок, закрывай это примечание и то, что выше.)",
+          "sha256": "eeb2fd5334f090bb8783a249f6d69c64b32195fe0fb3bcc5985fb0ea14ba1031"
+        }
+      ],
+      "author_acceptance": "accepted",
+      "suppress_in_review": true
+    },
+    {
+      "id": "AA202",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec07_expert_adaptation.tex",
+      "original_text": "(Примечание автора: Тут причина адаптивного, что прямая последовательность, по которой он работает\nнаходится прям у границы порога.)",
+      "text_sha256": "ac49bafc307988399cdae4c5449dc3d82441b22c996ec639adf7157744087c24",
+      "status": "REVIEWED",
+      "decision": "Вычитка e6f0559 / 657e3d7",
+      "response_ru": "Близость к порогу отмечена как гипотеза. Нужна проверка действующей уставки на записи 293.",
+      "implementation_status": "partial",
+      "author_replies": [
+        {
+          "text": "(Примечание автора: Ок, закрывай это примечание и то, что выше.)",
+          "sha256": "eeb2fd5334f090bb8783a249f6d69c64b32195fe0fb3bcc5985fb0ea14ba1031"
+        }
+      ],
+      "author_acceptance": "accepted",
+      "suppress_in_review": true
+    },
+    {
+      "id": "AA203",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec08_dense_validation.tex",
+      "original_text": "(Примечание автора: Не очень понятны цифры из серии \"$-13{,}28$\". От чего считаются?)",
+      "text_sha256": "896c74184c8390022e8403c99658f7945e02de15f266805b275de97f96a78a74",
+      "status": "REVIEWED",
+      "decision": "Вычитка e6f0559 / 657e3d7",
+      "response_ru": "В § 5.7 оставлено прямое сопоставление двух сетей в мс/с. Уточнено, сколько было длительных ошибок.",
+      "implementation_status": "implemented",
+      "author_replies": [
+        {
+          "text": "(Примечание автора: И чё? Всё равно не понятно, вообще, зачем ты говоришь про эти цифры? Почему бы не сказать, проще,\nмодель H123-D24 содержит ошибочных суждений на 5,93мс/с меньше, чем ближайшая на двух срезах и всё. Вот зачем было городить.\nНу пиши проще / понятнее и всё.)",
+          "sha256": "7c7aac02be747d5360c1f78782fdf39681556ee6430e47c2d36d5fb8a258cfcc"
+        }
+      ]
+    },
+    {
+      "id": "AA204",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec08_dense_validation.tex",
+      "original_text": "(Примечание автора: Вот каждый раз такие оговорки про 200мс и подобное кажутся уже излишни, не первый раз встречаю.\nИ должно стать и так понятно.)",
+      "text_sha256": "5eedcbb59415e646b8b2bf56b32c418e53323c89a58d006f4b951d1ee4dadf87",
+      "status": "REVIEWED",
+      "decision": "Вычитка e6f0559 / 657e3d7",
+      "response_ru": "Условие отбора сокращено до одной строки.",
+      "implementation_status": "implemented",
+      "author_replies": [
+        {
+          "text": "(Примечание автора: Ок, закрывай это примечание и то, что выше.)",
+          "sha256": "eeb2fd5334f090bb8783a249f6d69c64b32195fe0fb3bcc5985fb0ea14ba1031"
+        }
+      ],
+      "author_acceptance": "accepted",
+      "suppress_in_review": true
+    },
+    {
+      "id": "AA205",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec08_dense_validation.tex",
+      "original_text": "(Примечание автора: На этот рисунок, да и другие, хорошо бы добавлять адаптивный ещё всё же.\nЧтобы показывать условного учителя, с кем сравнивались, чтобы понимать, а был ли толк\nвсех этих ухищрений и изобретательств. Да и ты как-то то H123-D24 сравниваешь с двухвыборочной, то с пяти выборочной,\nто ещё с какой-то, поясняй эти моменты, пожалуйста, а то картинки рандомны кажутся.\nХотя идея тут и понятно - мол на двух срезах нейронка плоховато себя ведёт на фоне остальных.)",
+      "text_sha256": "bc8cc5a8ad1d6939e8453638dc2f14359b25c18b7b2aa81a13d2cdeaf0d36139",
+      "status": "REVIEWED",
+      "decision": "Вычитка e6f0559 / 657e3d7",
+      "response_ru": "Добавлен адаптивный орган на рисунки 294 и 34237, пояснён выбор компактной сети.",
+      "implementation_status": "implemented",
+      "author_replies": [
+        {
+          "text": "(Примечание автора: Ок, закрывай это примечание и то, что выше.)",
+          "sha256": "eeb2fd5334f090bb8783a249f6d69c64b32195fe0fb3bcc5985fb0ea14ba1031"
+        }
+      ],
+      "author_acceptance": "accepted",
+      "suppress_in_review": true
+    },
+    {
+      "id": "AA206",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec09_rtds_validation.tex",
+      "original_text": "(Примечание автора: Эмм... Ну явно плохая схема, надо оставить тут жёсткую пометку для меня, автора,\nЧтобы я нашёл картинку и перерисовал как подходящую для этого раздела.)",
+      "text_sha256": "b9b976d308b7ca1d46c06f8bf4fc3a32a760443af960df353b5738158fbbbeb6",
+      "status": "REVIEWED",
+      "decision": "Вычитка e6f0559 / 657e3d7",
+      "response_ru": "У схемы оставлено красное напоминание. Требуется исходный рисунок автора.",
+      "implementation_status": "partial",
+      "author_replies": [
+        {
+          "text": "(Примечание автора: Ок, закрывай это примечание и то, что выше.)",
+          "sha256": "eeb2fd5334f090bb8783a249f6d69c64b32195fe0fb3bcc5985fb0ea14ba1031"
+        }
+      ],
+      "author_acceptance": "accepted",
+      "suppress_in_review": true
+    },
+    {
+      "id": "AA207",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec09_rtds_validation.tex",
+      "original_text": "(Примечание автора: не понял абзац выше, если честно, к чему это?)",
+      "text_sha256": "8bc040849415d377418c807c8699556685bd5738dff5d3902acd350ab8b50692",
+      "status": "REVIEWED",
+      "decision": "Вычитка e6f0559 / 657e3d7",
+      "response_ru": "Переработка объяснения отложена до следующей вычитки.",
+      "implementation_status": "implemented",
+      "author_replies": [
+        {
+          "text": "(Примечание автора: Оставим на будущее переписывание.)",
+          "sha256": "4b35a5efaca53a490720123bb0abf2093c14a899aed39e85e1b06dbf48eb113f"
+        }
+      ]
+    },
+    {
+      "id": "AA208",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec09_rtds_validation.tex",
+      "original_text": "(Примечание автора: Ну да, можно убрать этот спор, картинка выше есть, а там сделать яркую красную пометку для меня, я найду картинку и сгенерим рисунок более веный.)",
+      "text_sha256": "80ef407527e6627b41acbed1cede97adea93072b5271214609cd9226cfa6354b",
+      "status": "REVIEWED",
+      "decision": "Вычитка e6f0559 / 657e3d7",
+      "response_ru": "Обсуждение скрыто, напоминание перенесено к схеме.",
+      "implementation_status": "implemented",
+      "author_replies": [
+        {
+          "text": "(Примечание автора: Ок, закрывай это примечание и то, что выше.)",
+          "sha256": "eeb2fd5334f090bb8783a249f6d69c64b32195fe0fb3bcc5985fb0ea14ba1031"
+        }
+      ],
+      "author_acceptance": "accepted",
+      "suppress_in_review": true
+    },
+    {
+      "id": "AA209",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec09_rtds_validation.tex",
+      "original_text": "(Примечание автора: Опа, фазный тут оказался лучше, вот это неожиданно. И дальше идёт...\nВероятно это связано с идиализированностью опытов? Ибо в реальных данных он работает прям плохо, ибо отпадание одной фзаы\nприводит к ложно отрицательному состоянию. А тут получается, что эти ложные отпаданию могу и ускорять работу.\nВ общем надо будет как-то обыграть, и/или показать картинками ещё, то адаптивный уж точно не хуже.\n\nНу и как раз фазный формульный может косячить при внутренних авариях, за счёт того, что отпадает по другим фазам. В общем у него есть\nкритичные огрехи, да и тут, прост симулированность данных скорее.\n\nДа и ведь важна скорость срабатывания / отпадания сигнала, а он тут как раз может у других сильно страдать...\nВот да, надо будет чётко обговариват сей момент, что важно ещё запаздывания от перелючений. Причём как неуверенное (хотя бы выборка)\nтак и более уверенное, длительное. Вероятно дальше это описано, тогда комментарий немного устарел и можно сей раздел вопроса не учитывать.)",
+      "text_sha256": "337cdaf606a1727dd770a6dce59e1e321d96f9fd0455e15f768399f659b46576",
+      "status": "REVIEWED",
+      "decision": "Вычитка e6f0559 / 657e3d7",
+      "response_ru": "Добавлены раздельные результаты по направлениям и архивам. Причина различия не установлена однозначно.",
+      "implementation_status": "partial",
+      "author_replies": [
+        {
+          "text": "(Примечание автора: Ок, закрывай это примечание и то, что выше.)",
+          "sha256": "eeb2fd5334f090bb8783a249f6d69c64b32195fe0fb3bcc5985fb0ea14ba1031"
+        }
+      ],
+      "author_acceptance": "accepted",
+      "suppress_in_review": true
+    },
+    {
+      "id": "AA210",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec09_rtds_validation.tex",
+      "original_text": "(Примечание автора: Справледливости ради, БАВР тут уже отработал, и 2-ая секция\nтоже была связана с аварией, пусть и не так сильно, поэтому и наблюдались подобные колебания.\nТак что сия разметка, может и та, которую хотелось бы, но не обязательная и не критичная уже.\nМожет в другим случае и наоборот, надо было бы сработать, ведь здесь напряжение проселло тоже.\nПрост по 1-ой секции сильнее была проблема и там быстро отработали. В общем картинка становится ясна с расмотрения обеих секций)",
+      "text_sha256": "6c48eb7797e741d5ecd3a6393cbdeae3b9992c21a5d398f92222863a3877eb70",
+      "status": "REVIEWED",
+      "decision": "Вычитка e6f0559 / 657e3d7",
+      "response_ru": "Уточнён смысл отклонений после работы БАВР на смежной секции.",
+      "implementation_status": "implemented",
+      "author_replies": [
+        {
+          "text": "(Примечание автора: Ок, закрывай это примечание и то, что выше.)",
+          "sha256": "eeb2fd5334f090bb8783a249f6d69c64b32195fe0fb3bcc5985fb0ea14ba1031"
+        }
+      ],
+      "author_acceptance": "accepted",
+      "suppress_in_review": true
+    },
+    {
+      "id": "AA211",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec09_rtds_validation.tex",
+      "original_text": "(Примечание автора: А причём тут две секции шин? Оно и на практике так, прост тут на RTDS смотрится. Фраза не верная.)",
+      "text_sha256": "31a52aaaf1cc4847778ac942c877d179444e5717158cb427b811aa1a6e4ed1c6",
+      "status": "REVIEWED",
+      "decision": "Вычитка e6f0559 / 657e3d7",
+      "response_ru": "Исправлено сопоставление эксплуатационных и расчётных режимов.",
+      "implementation_status": "implemented",
+      "author_replies": [
+        {
+          "text": "(Примечание автора: Ок, закрывай это примечание и то, что выше.)",
+          "sha256": "eeb2fd5334f090bb8783a249f6d69c64b32195fe0fb3bcc5985fb0ea14ba1031"
+        }
+      ],
+      "author_acceptance": "accepted",
+      "suppress_in_review": true
+    },
+    {
+      "id": "AA212",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec09_rtds_validation.tex",
+      "original_text": "(Примечание автора: Да вообще, а зачем разделять RMS и 1-ую гармоники, давай статистику по ней и всё. Или... \nИли да, пусть по RMS будет, чтобы и для всяких там колебаний подходило, прост это уже излишне - так подробно.)",
+      "text_sha256": "95ad73a719fc82494b5dfa75544e91753f9b9f6f2447a710ad72606cef04f46f",
+      "status": "REVIEWED",
+      "decision": "Вычитка e6f0559 / 657e3d7",
+      "response_ru": "Сохранено общее действующее значение, первая гармоника использована при анализе изменения тока.",
+      "implementation_status": "implemented",
+      "author_replies": [
+        {
+          "text": "(Примечание автора: Ок, закрывай это примечание и то, что выше.)",
+          "sha256": "eeb2fd5334f090bb8783a249f6d69c64b32195fe0fb3bcc5985fb0ea14ba1031"
+        }
+      ],
+      "author_acceptance": "accepted",
+      "suppress_in_review": true
+    },
+    {
+      "id": "AA213",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec09_rtds_validation.tex",
+      "original_text": "(Примечание автора: А вот как раз быстродействие и правильность в момент аварии очень важны.\nОтсюда надо бы считать запаздывания, от моментов коммутаций, как тут - так и в опытных данных. Как я и говорил выше по\nлюбому отпаданию и уверенному.\nХотя в разделе 5.8.7 об этом пишется что-то, да, сейчас гляну там.)",
+      "text_sha256": "87fe219d85526d7b1d5e7fdccf57a68eaf79e94abc544bbf97382ca967ad2f60",
+      "status": "REVIEWED",
+      "decision": "Вычитка e6f0559 / 657e3d7",
+      "response_ru": "Выполнен отсчёт от появления КЗ и экспертных переходов. Остальные коммутации и фактические моменты повреждения в эксплуатационных записях требуют синхронных меток.",
+      "implementation_status": "partial",
+      "author_replies": [
+        {
+          "text": "(Примечание автора: Ок, закрывай это примечание и то, что выше.)",
+          "sha256": "eeb2fd5334f090bb8783a249f6d69c64b32195fe0fb3bcc5985fb0ea14ba1031"
+        }
+      ],
+      "author_acceptance": "accepted",
+      "suppress_in_review": true
+    },
+    {
+      "id": "AA214",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec09_rtds_validation.tex",
+      "original_text": "(Примечание автора: Ну... На картинке может и так. Вот только тут БАВР уже отработал... \nТак что спорноый случа получается. Хотя да, хотелось бы, чтобы РНМ себя везде вёл верно.)",
+      "text_sha256": "c390d7818178fd7da94c5ccc8c264a7739a2fc8022b77490d083575891e18c57",
+      "status": "REVIEWED",
+      "decision": "Вычитка e6f0559 / 657e3d7",
+      "response_ru": "Отделена устойчивость после переключения от правильности пуска.",
+      "implementation_status": "implemented",
+      "author_replies": [
+        {
+          "text": "(Примечание автора: Ок, закрывай это примечание и то, что выше.)",
+          "sha256": "eeb2fd5334f090bb8783a249f6d69c64b32195fe0fb3bcc5985fb0ea14ba1031"
+        }
+      ],
+      "author_acceptance": "accepted",
+      "suppress_in_review": true
+    },
+    {
+      "id": "AA215",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec09_rtds_validation.tex",
+      "original_text": "(Примечание автора: Вот кстати, думаю стоит сделать всё же различие на \n- любая выборка, ибо это может позволить \"отпустить\"\n- уверенное, как раз эти 5мс.)",
+      "text_sha256": "bd066ff441a15fea8ae64ebbf6db7296f25674a70e9d3e83117f2e568754c6b9",
+      "status": "REVIEWED",
+      "decision": "Вычитка e6f0559 / 657e3d7",
+      "response_ru": "Рассчитаны два условия появления сигнала в одном окне.",
+      "implementation_status": "implemented",
+      "author_replies": [
+        {
+          "text": "(Примечание автора: Ок, закрывай это примечание и то, что выше.)",
+          "sha256": "eeb2fd5334f090bb8783a249f6d69c64b32195fe0fb3bcc5985fb0ea14ba1031"
+        }
+      ],
+      "author_acceptance": "accepted",
+      "suppress_in_review": true
+    },
+    {
+      "id": "AA216",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec09_rtds_validation.tex",
+      "original_text": "(Примечание автора: Чёт по рисунку - фазный формульный опять лучше всех, вот прям очень непонятно...\nНу и наиболее важны, конечно отключения, переход к обратному то есть. Но и к прямому можно бы посмотреть.\nЧто-то там не то как будто, или же - излишне на самом деле, и фазный прост шумит что ли...\nВ общем, надо разобраться.)",
+      "text_sha256": "4129b23c98842433f29c09477d9f2936e0c7eb00a29363926ee5b8df97c0bd85",
+      "status": "REVIEWED",
+      "decision": "Вычитка e6f0559 / 657e3d7",
+      "response_ru": "Сравнены оба направления. Проверено, сохраняется ли преимущество при удержании.",
+      "implementation_status": "implemented",
+      "author_replies": [
+        {
+          "text": "(Примечание автора: Ок, закрывай это примечание и то, что выше.)",
+          "sha256": "eeb2fd5334f090bb8783a249f6d69c64b32195fe0fb3bcc5985fb0ea14ba1031"
+        }
+      ],
+      "author_acceptance": "accepted",
+      "suppress_in_review": true
+    },
+    {
+      "id": "AA217",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec07_expert_adaptation.tex",
+      "original_text": "(Примечание автора: И убери везде в тексте вот эти длинные тире \"---\", замени их на обычные \"--\" (вроде так пишутся).\nКак поменяешь, можешь сразу закрывать задачу.)",
+      "text_sha256": "c478111664faa87d79278dcfc966c45ce348fb9300fda8c9f502938d8728df9a",
+      "status": "REVIEWED",
+      "decision": "Вычитка главы 5",
+      "response_ru": "В основном тексте главы заменены длинные тире.",
+      "implementation_status": "implemented",
+      "author_acceptance": "accepted",
+      "suppress_in_review": true
+    },
+    {
+      "id": "AA218",
+      "file": "docs/Dissertation/manuscript/chapters/ch05_ml_adaptive_algorithms/sec09_rtds_validation.tex",
+      "original_text": "(Примечание автора: ометка на будущее, наверное пока править не надо, потом вычитывать раздел как будем, тогда и сделаем.\nА суть в следующем - мне кажется, что начинает дублировать предыдущий график и опыт и можно будет объединить, оставить этот более полный\nили ещё как-то обработать. В общем, плодить в ширь, а не смысл улучшает. Сейчас это поток мыслей, мол что делалось не удаляя предыдущее.)",
+      "text_sha256": "4c90b8b2033b9be479430adeeec1c03c111ba898ef2b36b9781b0ef53764b6e1",
+      "status": "REVIEWED",
+      "decision": "Вычитка главы 5",
+      "response_ru": "Объединение двух способов оценки быстродействия оставлено до следующей вычитки.",
+      "implementation_status": "deferred"
     }
   ],
-  "updated": "2026-11-11",
+  "updated": "2026-12-26",
   "policy": "Original text retained; status means reviewed disposition, not automatic completion of related scientific work. Never silently delete notes."
 }
