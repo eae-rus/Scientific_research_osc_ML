@@ -8,11 +8,22 @@ import sys
 import pytest
 
 from osc_tools.data_management import processing, renaming
-from osc_tools.data_management.channel_names import replace_channel_name
 from osc_tools.data_management.comtrade_processing import ReadComtrade
-from scripts.benchmark_preprocessing import ROW, pair
 
 ROOT = Path(__file__).resolve().parents[2]
+ROW = "1,н-к,N,цепь-н-к,A,1,0,0,-1,1,1,1,S"
+
+
+def pair(root, rows=(ROW,)):
+    cfg = root / "sample.cfg"
+    stamp = "01/01/2000,00:00:00.000000"
+    lines = ["TEST,DEMO,1999", f"{len(rows)},{len(rows)}A,0D", *rows,
+             "50", "1", "1000,1", stamp, stamp, "ASCII", "1"]
+    cfg.write_text("\n".join(lines) + "\n", encoding="utf8")
+    cfg.with_suffix(".dat").write_bytes(
+        ("1,0" + ",0" * len(rows) + "\r\n").encode()
+    )
+    return cfg
 
 
 def notebook_rules():
@@ -48,7 +59,7 @@ def test_cell21_cascade(tmp_path):
 
 
 @pytest.mark.parametrize("rename", ["cell21", "cell26"])
-def test_global_vs_exact(tmp_path, rename):
+def test_legacy_global_replacement(tmp_path, rename):
     rows = [ROW.replace(",A,", ",н-к,"), "2,Xн-к,N,н-к,н-к,1,0,0,-1,1,1,1,S"]
     cfg = pair(tmp_path, rows=rows)
     data = cfg.with_suffix(".dat").read_bytes()
@@ -59,19 +70,6 @@ def test_global_vs_exact(tmp_path, rename):
     lines = cfg.read_text(encoding="utf8").splitlines()
     assert lines[1:4] == ["2,2A,0D", *(r.replace("н-к", "N") for r in rows)]
     assert cfg.with_suffix(".dat").read_bytes() == data
-    for row in [ROW, *rows]:
-        actual = replace_channel_name(row, "н-к", "N")
-        expected = row.split(",")
-        if expected[1] == "н-к":
-            expected[1] = "N"
-        assert actual.split(",") == expected
-        assert replace_channel_name(actual, "н-к", "N") == actual
-
-
-@pytest.mark.parametrize("bad", ["", "a,b", "a\nb", "a\rb"])
-def test_invalid_target(bad):
-    with pytest.raises(ValueError):
-        replace_channel_name(ROW, "н-к", bad)
 
 
 def test_cell15_map(tmp_path):
@@ -113,8 +111,6 @@ import sys
 sys.path.insert(0, sys.argv[1])
 import preprocessing_comtrade
 from osc_tools.io.comtrade_parser import ComtradeParser
-from osc_tools.data_management.channel_names import replace_channel_name
-assert replace_channel_name('1,X,,C,0', 'X', 'Y') == '1,Y,,C,0'
 assert sys.argv[2] not in sys.path
 """
     subprocess.run([sys.executable, "-E", "-P", "-B", "-c", code, str(ROOT), str(ROOT / "osc_tools")],

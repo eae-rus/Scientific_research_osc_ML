@@ -46,12 +46,19 @@ class PreparationTests(unittest.TestCase):
         doc.write_bytes(b'original')
         seed = self.root / 'seed.json'
         seed.write_text(json.dumps({'case_registry': {'__prepared__/reserved': 'case_000012'},
-            'prepared_cases': [{'case_id': 'case_000012', 'primary_document': str(doc)}]}), encoding='utf-8')
+            'prepared_cases': [
+                {'case_id': 'case_000012', 'primary_document': (self.case / '..' / doc.name).as_posix()},
+                {'case_id': 'case_000099', 'primary_document': str(self.source / '..' / doc.name)}
+            ]}), encoding='utf-8')
         output, _ = self.run_prepare(seed_inventory=str(seed))
         repeated, _ = self.run_prepare('repeated', seed_inventory=str(output / 'original_inventory.json'))
         for location in (output, repeated):
             cases = json.loads((location / 'provenance_index.json').read_text(encoding='utf-8'))['cases']
             self.assertIn('case_000012', [c['case_id'] for c in cases])
+            inventory = json.loads((location / 'original_inventory.json').read_text(encoding='utf-8'))
+            keys = [k for k, v in inventory['case_registry'].items() if v == 'case_000012']
+            self.assertEqual(keys, ['__loose__/2024/loose '])
+            self.assertEqual(inventory['registry_aliases']['__prepared__/reserved'], 'case_000012')
 
     def test_comtrade_legacy_dat_and_derivative_return(self):
         (self.case / 'rec.cfg').write_bytes(b'configuration')

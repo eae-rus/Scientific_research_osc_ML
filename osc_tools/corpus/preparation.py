@@ -289,6 +289,9 @@ class CorpusPreparer:
         for case in seed.get('prepared_cases', []):
             if case.get('primary_document'):
                 original = Path(case['primary_document'])
+                if not original.is_absolute():
+                    continue
+                original = original.resolve()
                 if original.is_relative_to(self.source):
                     reserved[original.relative_to(self.source).as_posix()] = case['case_id']
         for group in plan['groups']:
