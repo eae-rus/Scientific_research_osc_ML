@@ -1,5 +1,4 @@
 import os
-import sys
 import polars as pl
 import numpy as np
 from tqdm.auto import tqdm
@@ -10,8 +9,6 @@ from typing import List, Set, Union
 import json
 from tqdm import tqdm # Для визуализации прогресса
 
-ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
-sys.path.append(ROOT_DIR)
 
 from osc_tools.data_management.channel_phases import has_phase_conflict
 from osc_tools.data_management.comtrade_processing import ReadComtrade
