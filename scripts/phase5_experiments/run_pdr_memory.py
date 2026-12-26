@@ -1,5 +1,7 @@
 """F5: causal expert adaptation and paired validation of phase H123-D24."""
 
+import argparse
+import shutil
 import csv
 import hashlib
 import json
@@ -17,6 +19,7 @@ from osc_tools.ml.dataset_registry import create_source
 from osc_tools.ml.phase5_contracts import TimebaseContract
 from osc_tools.pdr.signal_analysis import derive_missing_currents
 from osc_tools.pdr.h123_memory import H123Memory
+from osc_tools.pdr.memory_stability import lanes, stable_grid, switching_cost
 from osc_tools.pdr.pdr_trainer import pdr_combined_loss
 from osc_tools.pdr.temporal_metrics import temporal_metrics
 from scripts.phase5_experiments.evaluate_pdr_expert_holdout import _config_from_json
@@ -30,9 +33,9 @@ BASE = ROOT / "experiments/phase5/pdr_expert_snapshot_5_stride5_h123_deep24_phas
 OUT = BASE.with_name(BASE.name + "_memory")
 
 
-def load_model(device, use_graphs=True):
-    cfg = _config_from_json(BASE / "config.json")
-    model, head, _ = _build_model(cfg, None, BASE / "latest_checkpoint.pt")
+def load_model(device, use_graphs=True, source=BASE):
+    cfg = _config_from_json(source / "config.json")
+    model, head, _ = _build_model(cfg, None, source / "latest_checkpoint.pt")
     net = H123Memory(model, head).to(device)
     net.use_graphs = use_graphs
     return net
@@ -102,9 +105,21 @@ def windows(record, ends):
     )
 
 
-def sequence(record, rng=None, smoke=False):
+def sequence(record, rng=None, smoke=False, fine=False):
     name, _, _, _, tb, y, mask = record
     shift = 0 if rng is None else rng.integers(int(tb.sampling_rate_hz * 0.001) + 1)
+    if fine:
+        ends, valid, stable = stable_grid(
+            y, mask, tb.sampling_rate_hz, tb.spp, shift, smoke
+        )
+        f, p = windows(record, ends)
+        return (
+            f,
+            p,
+            torch.tensor(y[ends], dtype=torch.long),
+            torch.tensor(valid),
+            torch.tensor(stable),
+        )
     # Round absolute times, not each increment (e.g. 5.5 samples at 1100 Hz).
     ends = (
         tb.spp
@@ -121,10 +136,10 @@ def sequence(record, rng=None, smoke=False):
 
 
 def recurrent_step(net, h, mask, history, slot=0):
-    # Training receives raw windows so each graph includes all 24 blocks.
+    # Only joint training needs gradients through the first 12 blocks.
     # Dense inference can still amortize the first 12 blocks over many windows.
     if not net.use_graphs or not h.is_cuda:
-        if torch.is_grad_enabled():
+        if torch.is_grad_enabled() and not net.frozen_core:
             h, mask = net.encode(h, mask)
         return net.step(h, mask, history)
     training = torch.is_grad_enabled()
@@ -138,7 +153,7 @@ def recurrent_step(net, h, mask, history, slot=0):
     if key not in net._graphs:
 
         def call(x, missing, prev, *weights):
-            if training:
+            if training and not net.frozen_core:
                 x, missing = net.encode(x, missing)
             result, state = net.step(x, missing, prev)
             return result["logits"], result["applicability_logit"], state
@@ -178,16 +193,29 @@ def recurrent_step(net, h, mask, history, slot=0):
     return dict(logits=logits.clone(), applicability_logit=valid.clone()), state.clone()
 
 
-def batch_pass(net, batch, optimizer=None, verify=False):
+def batch_pass(net, batch, optimizer=None, verify=False, width=1):
     with torch.set_grad_enabled(optimizer is not None):
-        return _batch_pass(net, batch, optimizer, verify)
+        return _batch_pass(net, batch, optimizer, verify, width)
 
 
-def _batch_pass(net, batch, optimizer, verify):
+def _batch_pass(net, batch, optimizer, verify, width):
     device = next(net.parameters()).device
-    f, p, y, valid = [pad_sequence(items).to(device) for items in zip(*batch)]
+    tensors = [pad_sequence(items).to(device) for items in zip(*batch)]
+    f, p, y, valid = tensors[:4]
+    records = y.size(1)
+    previous = None
+    if width > 1:
+        # End padding is only for the final, possibly incomplete 5 ms tick.
+        pad = (-len(y)) % width
+
+        def pack(tensor):
+            if pad:
+                tensor = torch.cat((tensor, tensor.new_zeros((pad, *tensor.shape[1:]))))
+            return tensor.reshape(-1, width * records, *tensor.shape[2:])
+
+        f, p, y, valid, stable = map(pack, tensors)
     T, B = y.shape
-    if optimizer is not None:
+    if optimizer is not None and not net.frozen_core:
         h, mask = f, p
     else:
         h, mask = zip(
@@ -202,6 +230,8 @@ def _batch_pass(net, batch, optimizer, verify):
     if optimizer:
         optimizer.zero_grad(set_to_none=True)
     losses = []
+    totals = f.new_zeros(6)
+    n_valid = valid.sum().clamp_min(1)
     for t in range(T):
         out, history = recurrent_step(net, h[t], mask[t], history, t % 5)
         if verify and t in (0, 4, 10):
@@ -230,14 +260,23 @@ def _batch_pass(net, batch, optimizer, verify):
                     supervised_mask=active,
                 ),
             )
+            weighted = loss * active.sum()
+            if width > 1:
+                guard = stable[start : t + 1].reshape(-1, records)
+                variation, previous, edges = switching_cost(
+                    logits.reshape(-1, records, 3),
+                    target.reshape(-1, records),
+                    guard,
+                    previous,
+                )
+                totals[3:] += torch.stack((variation.detach(), edges, guard.sum()))
+                weighted = weighted + net.stability_weight * variation
             if optimizer:
-                (loss * active.sum() / valid.sum().clamp_min(1)).backward()
+                (weighted / n_valid).backward()
             history = history.detach()
             losses.clear()
-            if start == 0:
-                totals = logits.new_zeros(3)
             pred = torch.where(logits[:, 2] >= 0, logits[:, :2].argmax(1), -999)
-            totals += torch.stack(
+            totals[:3] += torch.stack(
                 (
                     loss.detach() * active.sum(),
                     ((pred != target) & active).sum(),
@@ -263,22 +302,42 @@ def epoch(
 ):
     rng = np.random.default_rng(seed) if optimizer else None
     records = sorted(records, key=lambda r: len(r[5]) / r[4].sampling_rate_hz)
-    groups = [records[i : i + batch_size] for i in range(0, len(records), batch_size)]
+    fine = getattr(net, "stability_weight", None) is not None
+    by_width = {}
+    for record in records:
+        width = lanes(record[4].sampling_rate_hz) if fine else 1
+        by_width.setdefault(width, []).append(record)
+    groups = [
+        (width, rows[i : i + batch_size])
+        for width, rows in by_width.items()
+        for i in range(0, len(rows), batch_size)
+    ]
     if rng:
         rng.shuffle(groups)
     progress = ProgressReporter(label, len(groups), "пак.")
     progress.update(0)
-    total = np.zeros(3)
-    for i, group in enumerate(groups):
-        batch = [sequence(r, rng, smoke) for r in group]
-        total += batch_pass(net, batch, optimizer, verify=verify and i == 0)
+    total = np.zeros(6)
+    for i, (width, group) in enumerate(groups):
+        batch = [sequence(r, rng, smoke, fine) for r in group]
+        total += batch_pass(
+            net, batch, optimizer, verify=verify and i == 0, width=width
+        )
         progress.update(i + 1)
     progress.finish()
     if not total[2]:
         raise ValueError("No supervised positions")
-    return dict(
+    result = dict(
         loss=total[0] / total[2], state_error=total[1] / total[2], points=int(total[2])
     )
+    if fine:
+        result.update(
+            classification_loss=result["loss"],
+            variation=total[3] / total[2],
+            stable_switches=int(total[4]),
+            stable_pairs=int(total[5]),
+        )
+        result["loss"] += net.stability_weight * result["variation"]
+    return result
 
 
 @torch.no_grad()
@@ -386,13 +445,35 @@ def run(
     make_gallery,
     comtrade,
     gallery_epoch,
+    experiment="joint",
+    checkpoint="latest",
+    stability_weight=0.25,
+    patience=10,
 ):
+    if experiment not in ("joint", "frozen", "stable", "control"):
+        raise ValueError(experiment)
+    directory = (
+        OUT if experiment == "joint" else OUT.with_name(OUT.name + "_" + experiment)
+    )
+    fine = experiment in ("stable", "control")
+    source = BASE.with_name(BASE.name.replace("expert", "weak")) if fine else BASE
+    if fine:
+        if experiment == "control":
+            stability_weight = 0.0
+        if not np.isfinite(stability_weight) or stability_weight < 0 or patience < 0:
+            raise ValueError("Проверьте STABILITY_WEIGHT и PATIENCE")
+    checkpoint = str(checkpoint)
+    if checkpoint not in ("latest", "best") and not checkpoint.isdecimal():
+        raise ValueError(checkpoint)
+
+    if action == "train" and not resume and (directory / "memory_config.json").exists():
+        raise ValueError("Каталог уже занят. Проверьте журнал перед продолжением.")
     if action not in ("train", "smoke", "validation", "rtds", "gallery"):
         raise ValueError(f"Неизвестный ACTION: {action}")
     if action == "gallery":
         found = False
         for kind in ("validation", "rtds"):
-            folder = OUT / f"{kind}_{gallery_epoch}"
+            folder = directory / f"{kind}_{gallery_epoch}"
             if (folder / "summary.json").exists():
                 gallery(folder, kind, comtrade)
                 found = True
@@ -410,13 +491,45 @@ def run(
 
     torch.manual_seed(42)
     torch.set_num_threads(2)
-    print(f"РНМ H123-D24 с памятью | {action} | {device} | {OUT}", flush=True)
-    net = load_model(device, use_graphs)
-    base_hash = hashlib.sha256((BASE / "latest_checkpoint.pt").read_bytes()).hexdigest()
-    opt = torch.optim.AdamW(
-        net.parameters(), lr=learning_rate, weight_decay=weight_decay
+    print(f"РНМ H123-D24 с памятью | {action} | {device} | {directory}", flush=True)
+    net = load_model(device, use_graphs, source)
+    if experiment == "frozen":
+        net.freeze_core()
+    if fine:
+        net.stability_weight = stability_weight
+        if (
+            torch.load(
+                source / "latest_checkpoint.pt", map_location="cpu", weights_only=False
+            )["epoch"]
+            != 300
+        ):
+            raise ValueError("Ожидались веса 300-й эпохи обучения с учителем")
+    params = [p for p in net.parameters() if p.requires_grad]
+    print(f"Обучаемых параметров {sum(p.numel() for p in params):,}", flush=True)
+    best = float("inf")
+    config = dict(
+        experiment=experiment,
+        batch_size=batch_size,
+        learning_rate=learning_rate,
+        weight_decay=weight_decay,
+        source=source.name,
     )
-    path = OUT / "latest.pt"
+    stale = 0
+    if fine:
+        config.update(
+            stability_weight=stability_weight, guard_ms=5, step_ms=1, patience=patience
+        )
+    base_hash = hashlib.sha256(
+        (source / "latest_checkpoint.pt").read_bytes()
+    ).hexdigest()
+    opt = torch.optim.AdamW(params, lr=learning_rate, weight_decay=weight_decay)
+    path = directory / "latest.pt"
+    if action in ("validation", "rtds"):
+        path = directory / (
+            f"epoch_{int(checkpoint):03}.pt"
+            if checkpoint.isdecimal()
+            else checkpoint + ".pt"
+        )
     start = 1
     if action in ("validation", "rtds") or (resume and action == "train"):
         ck = torch.load(path, map_location=device, weights_only=True)
@@ -427,11 +540,16 @@ def run(
                 "Expected full-model checkpoint, found adapter-only weights"
             )
         net.load_state_dict(ck["model"])
-        opt.load_state_dict(ck["optimizer"])
+        if action == "train":
+            if ck.get("run_config", config) != config:
+                raise ValueError("Настройки запуска и контрольной точки различаются")
+            opt.load_state_dict(ck["optimizer"])
+            best = ck.get("best_loss", best)
+            stale = ck.get("stale", 0)
         start = ck["epoch"] + 1
     if action in ("validation", "rtds"):
         net.eval()
-        folder = OUT / f"{action}_{start-1}"
+        folder = directory / f"{action}_{start-1}"
         folder.mkdir(parents=True, exist_ok=True)
         rows = {}
         progress = ProgressReporter(
@@ -458,7 +576,24 @@ def run(
         (folder / "records.json").write_text(
             json.dumps(rows, ensure_ascii=False), encoding="utf8"
         )
-        summarize(folder, rows, base_hash, action)
+        # The paired baseline in the gallery is the expert model even when
+        # training started from the 300th weak epoch.
+        baseline_hash = hashlib.sha256(
+            (BASE / "latest_checkpoint.pt").read_bytes()
+        ).hexdigest()
+        summarize(folder, rows, baseline_hash, action)
+        (folder / "evaluated.json").write_text(
+            json.dumps(
+                dict(
+                    experiment=experiment,
+                    epoch=start - 1,
+                    initial_sha256=base_hash,
+                    checkpoint_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                ),
+                indent=2,
+            ),
+            encoding="utf8",
+        )
         print(folder / "summary.json", flush=True)
         if make_gallery:
             gallery(folder, action, comtrade)
@@ -467,7 +602,11 @@ def run(
     if not smoke:
         if action != "train" or (path.exists() and not resume):
             raise ValueError("Check action / resume")
-        OUT.mkdir(exist_ok=True)
+        directory.mkdir(exist_ok=True)
+        (directory / "memory_config.json").write_text(
+            json.dumps(dict(**config, epochs=epochs, base_sha256=base_hash), indent=2),
+            encoding="utf8",
+        )
     if not smoke and start > epochs:
         print(f"Уже завершено {start-1} эпох. Цель — {epochs}.")
         return
@@ -480,6 +619,12 @@ def run(
         train = train[:batch_size]
     val = list(expert("validation", 1 if smoke else None))
     print(f"Обучение — {len(train)} записей, проверка — {len(val)}", flush=True)
+    if smoke and net.frozen_core:
+        frozen = {
+            k: v.detach().clone()
+            for k, v in net.state_dict().items()
+            if not k.startswith("adapter.")
+        }
     if smoke:
         net.eval()
         with torch.no_grad():
@@ -494,7 +639,9 @@ def run(
     target = 1 if smoke else epochs
     for n in range(start, target + 1):
         t = time.monotonic()
-        net.train()
+        # Independent dropout masks create artificial changes between lanes.
+        # Evaluation mode keeps gradients enabled for all weights in fine mode.
+        net.train(not fine)
         metrics = epoch(
             net,
             train,
@@ -513,21 +660,39 @@ def run(
                 batch_size=batch_size,
                 label=f"РНМ {n}/{target} проверка",
             )
+        # Same selection criterion for the fine-grid control and penalty runs.
+        selection = check.get("classification_loss", check["loss"])
         row = dict(
             epoch=n, train=metrics, validation=check, seconds=time.monotonic() - t
         )
+        if fine:
+            row["selection_loss"] = selection
+
         print(
             f"Эпоха {n}/{target} | обучение / проверка | loss {metrics['loss']:.5f} / {check['loss']:.5f} | "
             f"ошибка {metrics['state_error']:.2%} / {check['state_error']:.2%} | {row['seconds']:.1f} с",
             flush=True,
         )
+        if fine:
+            print(
+                f"Проверка | основная потеря {check['classification_loss']:.6f} | вариация {check['variation']:.6f} | смены {check['stable_switches']}/{check['stable_pairs']}",
+                flush=True,
+            )
         if smoke:
+            if net.frozen_core:
+                assert not net.base.training and not net.head.training
+                for k, v in frozen.items():
+                    torch.testing.assert_close(net.state_dict()[k], v, rtol=0, atol=0)
             for part in (
-                net.base.encoder_blocks[0],
-                net.base.encoder_blocks[-1],
-                net.head.class_head,
-                net.head.applicability_head,
-                net.adapter[-1],
+                (net.adapter[-1],)
+                if net.frozen_core
+                else (
+                    net.base.encoder_blocks[0],
+                    net.base.encoder_blocks[-1],
+                    net.head.class_head,
+                    net.head.applicability_head,
+                    net.adapter[-1],
+                )
             ):
                 assert any(
                     p.grad is not None and p.grad.abs().sum() > 0
@@ -535,10 +700,16 @@ def run(
                 )
             assert net.adapter[-1].weight.abs().sum() > 0
         else:
-            tmp = OUT / "latest.tmp"
+            improved = selection < best
+            best = min(selection, best)
+            stale = 0 if improved else stale + 1
+            tmp = directory / "latest.tmp"
             torch.save(
                 dict(
                     base=base_hash,
+                    best_loss=float(best),
+                    stale=stale,
+                    run_config=config,
                     model=net.state_dict(),
                     optimizer=opt.state_dict(),
                     epoch=n,
@@ -546,8 +717,16 @@ def run(
                 tmp,
             )
             tmp.replace(path)
-            with (OUT / "history.jsonl").open("a") as log:
+            for filename in (["best.pt"] if improved else []) + (
+                [f"epoch_{n:03}.pt"] if n % 10 == 0 else []
+            ):
+                shutil.copyfile(path, tmp)
+                tmp.replace(directory / filename)
+            with (directory / "history.jsonl").open("a") as log:
                 print(json.dumps(row), file=log)
+            if fine and patience and stale >= patience:
+                print(f"Ранняя остановка, {stale} эпох без улучшения", flush=True)
+                break
 
     print(
         "Проверка пройдена, веса не сохранялись." if smoke else f"Сохранено: {path}",
@@ -557,15 +736,18 @@ def run(
 
 def run_manual():
     """Настройки ручного запуска через F5."""
-    # Режимы: smoke — короткая проверка, train — совместное дообучение.
+    # Режимы: smoke — короткая проверка, train — обучение выбранного варианта.
     # validation — экспертные записи, rtds — обе секции, gallery — повторный экспорт.
-    ACTION = "gallery"
+    # stable — обучение со штрафом за переключения, control — без штрафа.
+    EXPERIMENT = "stable"  # frozen — этап 3, joint — прежнее совместное обучение
+    CHECKPOINT = "latest"  # Только для validation/rtds после обучения.
+    ACTION = "train"
     RESUME = False  # True — продолжить с latest.pt после прерывания.
     EPOCHS = 100  # Целевая эпоха с учётом уже пройденных.
     BATCH_SIZE = 32  # Число осциллограмм в пакете.
     LEARNING_RATE = 1e-4
     WEIGHT_DECAY = 1e-4
-    DEVICE = "auto"  # auto | cuda | cpu
+    DEVICE = "cuda"  # auto | cuda | cpu
     USE_GRAPHS = True  # Ускорение CUDA. При несовместимости выбрать False.
 
     # После validation и rtds. Исходная разметка остаётся в своих каталогах.
@@ -573,14 +755,31 @@ def run_manual():
     EXPORT_COMTRADE = True  # Дополнительно копии CFG/DAT с ответами РНМ.
     GALLERY_EPOCH = EPOCHS  # Только для gallery, без повторного расчёта сети.
 
+    # Только stable и control. Обе серии начинают с 300-й эпохи учителя.
+    FINE_BATCH_SIZE = 8  # пять временных позиций каждой записи считаются параллельно
+    FINE_LEARNING_RATE = 2e-5
+    STABILITY_WEIGHT = 0.25  # control автоматически использует ноль
+    PATIENCE = 10  # ранняя остановка, 0 отключает её
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--experiment", default=EXPERIMENT)
+    parser.add_argument("--action", default=ACTION)
+    parser.add_argument("--checkpoint", default=CHECKPOINT)
+    parser.add_argument("--resume", action="store_true", default=RESUME)
+    parser.add_argument("--device", default=DEVICE)
+    args = parser.parse_args()
+    fine = args.experiment in ("stable", "control")
     run(
-        action=ACTION,
-        resume=RESUME,
+        action=args.action,
+        experiment=args.experiment,
+        checkpoint=args.checkpoint,
+        resume=args.resume,
         epochs=EPOCHS,
-        batch_size=BATCH_SIZE,
-        learning_rate=LEARNING_RATE,
+        batch_size=FINE_BATCH_SIZE if fine else BATCH_SIZE,
+        learning_rate=FINE_LEARNING_RATE if fine else LEARNING_RATE,
         weight_decay=WEIGHT_DECAY,
-        device=DEVICE,
+        device=args.device,
+        patience=PATIENCE,
+        stability_weight=STABILITY_WEIGHT,
         use_graphs=USE_GRAPHS,
         make_gallery=MAKE_GALLERY,
         comtrade=EXPORT_COMTRADE,

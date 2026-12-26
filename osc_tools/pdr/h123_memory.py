@@ -19,6 +19,22 @@ class H123Memory(nn.Module):
         nn.init.zeros_(self.adapter[-1].weight)
         nn.init.zeros_(self.adapter[-1].bias)
 
+    frozen_core = False
+
+    def freeze_core(self):
+        """Keep the pretrained characteristic fixed, including dropout and buffers."""
+        self.frozen_core = True
+        self.base.requires_grad_(False).eval()
+        self.head.requires_grad_(False).eval()
+        return self
+
+    def train(self, mode=True):
+        super().train(mode)
+        if self.frozen_core:
+            self.base.eval()
+            self.head.eval()
+        return self
+
     def encode(self, features, provenance):
         m = self.base
         x, missing = m.sanitizer(features.transpose(1, 2))

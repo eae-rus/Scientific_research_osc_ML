@@ -1,0 +1,89 @@
+"""Regression tests for the fine grid, switching loss and frozen core."""
+
+import numpy as np
+import pytest
+
+torch = pytest.importorskip("torch")
+from osc_tools.pdr.memory_stability import stable_grid, lanes, switching_cost
+from osc_tools.pdr.h123_memory import H123Memory
+
+
+@pytest.mark.parametrize("rate", [600, 800, 1000, 1200, 1600, 6400])
+def test_physical_history_and_edges(rate):
+    y = np.ones(rate, dtype=int)
+    y[rate // 2 :] = 0
+    mask = np.ones_like(y, dtype=bool)
+    mask[rate * 3 // 4] = False
+    ends, valid, stable = stable_grid(y, mask, rate, rate // 50, 0)
+    width = lanes(rate)
+    assert np.all(np.diff(ends) > 0)
+    for n in (1, 4):
+        assert np.all(ends[width * n :] - ends[: -width * n] == n * rate // 200)
+    assert not stable[0]
+    assert stable.any()
+    assert np.all(valid[stable])
+    for point in (rate // 2, rate * 3 // 4):
+        assert not stable[abs(ends - point) <= rate // 200].any()
+
+
+def test_switch_penalty_counts_lanes_in_time_not_across_records():
+    # First record makes two extra switches, second record stays opposite.
+    x = torch.tensor([[2.0, -2.0], [-2.0, -2.0], [2.0, -2.0]], requires_grad=True)
+    z = torch.stack((x * 0, x, x * 0 + 1), dim=-1)
+    y = torch.ones_like(x)
+    stable = torch.ones_like(x, dtype=torch.bool)
+    stable[0] = False
+    cost, _, edges = switching_cost(z, y, stable)
+    assert edges == 2 and 1.9 < cost.item() < 2
+    left, prev, _ = switching_cost(z[:2], y[:2], stable[:2])
+    right, _, _ = switching_cost(z[2:], y[2:], stable[2:], prev)
+    torch.testing.assert_close(left + right, cost)
+    assert not prev.requires_grad
+    assert switching_cost(z, y, ~stable)[0] == 0
+    assert switching_cost(z, -y, stable)[0] == 0
+    cost.backward()
+    assert x.grad[1, 0] < 0 and not x.grad[:, 1].any()
+
+
+def test_applicability_toggling_is_not_free():
+    target = torch.ones(3, 1)
+    z = torch.zeros(3, 1, 3)
+    z[:, 0, 2] = torch.tensor([2.0, -2.0, 2.0])
+    cost, _, edges = switching_cost(z, -target, target.bool())
+    assert edges == 2 and cost > 1.9
+
+
+def test_only_adapter_updates_after_train_call():
+    from osc_tools.ml.models.transformer import PhysicalKANTransformer
+    from osc_tools.pdr.pdr_trainer import PDRTaskHead
+
+    threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        net = H123Memory(
+            PhysicalKANTransformer(
+                num_input_channels=36,
+                d_model=128,
+                num_heads=8,
+                num_layers=24,
+                d_ff=512,
+                signed_complex_input=True,
+                cyclic_angle_encoding=True,
+                use_provenance_embedding=True,
+            ),
+            PDRTaskHead(128),
+        ).freeze_core()
+        net.eval().train()
+        assert net.adapter.training and not net.base.training and not net.head.training
+        assert sum(t.numel() for t in net.parameters() if t.requires_grad) == 20768
+        x = torch.randn(2, 5, 36)
+        h, mask = net.encode(x, torch.ones_like(x, dtype=torch.long))
+        assert not h.requires_grad
+        out, _ = net.step(h, mask, torch.ones(2, 4, 195))
+        out["logits"].sum().backward()
+        assert net.adapter[-1].weight.grad.abs().sum() > 0
+        assert all(
+            p.grad is None for layer in (net.base, net.head) for p in layer.parameters()
+        )
+    finally:
+        torch.set_num_threads(threads)
