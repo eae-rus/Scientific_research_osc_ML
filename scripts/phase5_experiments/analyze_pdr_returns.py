@@ -1,4 +1,6 @@
 from pathlib import Path as P
+import sys
+sys.path.insert(0,str(P(__file__).resolve().parents[2]))
 import numpy as np, csv
 
 ROOT = P(__file__).resolve().parents[2]
@@ -116,15 +118,19 @@ def main():
 
             if rid not in (294, 34237):
                 continue
+            from osc_tools.pdr.expert_labels import read_comtrade_1999_ascii
+            channels = read_comtrade_1999_ascii(cfg).digital
+            teacher = np.where(channels["adaptive_pdr_mir__VALID"],
+                               channels["adaptive_pdr_mir__FWD"].astype(int), -999)
             lo, hi = (0.3, 1.45) if rid == 294 else (2.4, 2.7)
             t = np.arange(len(y)) / f
             fig, axes = plt.subplots(
-                5,
+                6,
                 1,
                 sharex=True,
                 figsize=(10, 5.7),
                 layout="constrained",
-                gridspec_kw={"height_ratios": [2, 2, 1, 1, 1]},
+                gridspec_kw={"height_ratios": [2, 2, 1, 1, 1, 1]},
             )
             for i, ax in enumerate(axes):
                 ax.spines[["right", "top"]].set_visible(False)
@@ -134,7 +140,7 @@ def main():
                         ax.plot(t, sig[:, 3 * i + j], color=c, lw=0.8, label="ABC"[j])
                     ax.set_ylabel(["Ток, А", "Напряжение, В"][i])
                 else:
-                    z = [y, *x[rid]][i - 2]
+                    z = [y, teacher, *x[rid]][i - 2]
                     ax.step(t, np.maximum(z, -1), where="post", color="#143559")
                     ax.fill_between(
                         t,
@@ -150,7 +156,7 @@ def main():
                         yticks=[-1, 0, 1], yticklabels=["Н", "О", "П"], ylim=(-1.3, 1.3)
                     )
                     ax.set_ylabel(
-                        ["Эксперт", "H123-D24", "Два среза"][i - 2],
+                        ["Эксперт", "Адаптивный", "H123-D24", "Два среза"][i - 2],
                         rotation=0,
                         ha="right",
                         va="center",
