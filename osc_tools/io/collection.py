@@ -131,17 +131,19 @@ def copy_verified(plan, destination, journal, *, workers=1):
                 yield group, state
 
 
-def _jobs(root, tag, profile, work, write, counts):
+def _jobs(root, tag, profile, work, write, counts, on_file=None):
     extracted = {}
     policy = dict(profile["limits"], archives="nested", hashes=True)
-    events = inventory(root, policy, extraction_root=work, extracted=extracted)
+    events = inventory(root, policy, extraction_root=work, extracted=extracted,
+                       hash_kinds=set(profile["formats"]), on_file=on_file)
     dfr = defaultdict(list)
     archives = {}
 
     def groups():
         for event in events:
             if event["event"] == "group":
-                if event["kind"] == "ekra-dfr" and event["status"] == "needs_header_grouping":
+                if (event["kind"] == "ekra-dfr" and "ekra-dfr" in profile["formats"]
+                        and event["status"] == "needs_header_grouping"):
                     item = event["components"][0]
                     dfr[tuple(item["chain"]), PurePosixPath(item["path"]).parent].append(item)
                 else:
@@ -204,7 +206,7 @@ def _origin(group):
                       [(p["chain"], p["path"]) for p in group["components"]]])
 
 
-def _execute(profile, dest, run_id, workers):
+def _execute(profile, dest, run_id, workers, progress):
     started = time.perf_counter()
     previous = _validate_previous(dest / "journals", run_id)
     counts = Counter(files=0, groups=0, copied=0, verified=0, aliases=0, written_bytes=0,
@@ -213,6 +215,19 @@ def _execute(profile, dest, run_id, workers):
     attempt = uuid.uuid4().hex
     summary = dict(run_id=run_id, attempt=attempt, status="running", workers=workers,
                    formats=profile["formats"], profile=PROFILE)
+    scanned = 0
+    active_root = None
+
+    def notify(phase, root=None):
+        if progress:
+            progress(dict(phase=phase, root=root or active_root, scanned=scanned,
+                          run_id=run_id, counts=dict(counts)))
+
+    def on_file():
+        nonlocal scanned
+        scanned += 1
+        notify("scan")
+
     _write(dest / "summary.json", summary)
     journal_path = dest / "journals" / (attempt + ".jsonl")
     with journal_path.open("x", encoding="utf8") as stream:
@@ -229,9 +244,13 @@ def _execute(profile, dest, run_id, workers):
         write("started", profile)
 
         def unique_jobs():
-            for tag, root in profile["roots"].items():
+            nonlocal active_root
+            for tag, root in sorted(profile["roots"].items()):
+                active_root = tag
+                notify("start")
                 work = stack.enter_context(tempfile.TemporaryDirectory(dir=dest / "staging"))
-                for group, paths in _jobs(system_path(root), tag, profile, work, write, counts):
+                for group, paths in _jobs(system_path(root), tag, profile, work, write, counts,
+                                          on_file if progress else None):
                     key = group["component_id"]
                     seen.add(_origin(group))
                     if key in known:
@@ -246,6 +265,7 @@ def _execute(profile, dest, run_id, workers):
                 counts[state] += 1
                 if state == "failed":
                     counts["issues"] += 1
+                    notify("copy", group["root"])
                     continue
                 parts = group["components"]
                 key = group["component_id"]
@@ -255,6 +275,7 @@ def _execute(profile, dest, run_id, workers):
                                       sha256=[p["sha256"] for p in parts]))
                 if state == "copied":
                     counts["written_bytes"] += sum(p["size"] for p in parts)
+                notify("copy", group["root"])
                 main = {"pair": ".cfg", "parma": ".do", "ndr": "f0"}.get(group["kind"])
                 for part, path in zip(parts, paths):
                     if group["kind"] != "ekra-dfr" and main and part["role"] != main:
@@ -283,16 +304,18 @@ def _execute(profile, dest, run_id, workers):
                        counts=counts, seconds=round(time.perf_counter() - started, 4))
         write("finished", summary)
         os.fsync(stream.fileno())
+    notify("manifest")
     for path in [dest / "run.json", dest / "_hash_table.json", dest / "conflicts.json",
                  *(dest / "journals").glob("*.jsonl")]:
         checksums[path.relative_to(dest).as_posix()] = _digest(path)
     _write(dest / "SHA256.json", checksums)
     summary["manifest_sha256"] = _digest(dest / "SHA256.json")
     _write(dest / "summary.json", summary)
+    notify("finished")
     return summary
 
 
-def verify(destination):
+def verify(destination, *, progress=None):
     """Check a closed run on another computer without opening any source paths."""
     dest = system_path(destination)
     _check_folder(dest)
@@ -305,6 +328,9 @@ def verify(destination):
     if _digest(dest / "SHA256.json") != report["manifest_sha256"]:
         raise ValueError("manifest mismatch")
     remaining = json.loads((dest / "SHA256.json").read_text(encoding="utf8"))
+    total = len(remaining)
+    if progress:
+        progress(dict(phase="verify", checked=0, total=total))
     for entries in directories(dest):
         for path, error in entries:
             name = path.relative_to(dest).as_posix()
@@ -314,6 +340,8 @@ def verify(destination):
                 continue
             if remaining.pop(name, None) != _digest(path):
                 raise ValueError("unexpected or changed transfer item")
+            if progress:
+                progress(dict(phase="verify", checked=total - len(remaining), total=total))
     if remaining:
         raise ValueError("missing transfer item")
     run = json.loads((dest / "run.json").read_text(encoding="utf8"))
@@ -329,11 +357,13 @@ def verify(destination):
         k: v for k, v in report.items() if k != "manifest_sha256"
     }:
         raise ValueError("summary does not match journal")
+    if progress:
+        progress(dict(phase="verified", checked=total, total=total))
     return report
 
 
-def collect(config, *, resume=None, workers=1):
-    """Create a new run or explicitly revalidate a previous run with the same configuration."""
+def collect(config, *, resume=None, workers=1, progress=None):
+    """Create or resume a run. Optional progress receives snapshots on the calling thread."""
     if not 1 <= workers <= 8:
         raise ValueError("workers must be in 1..8")
     if not config.get("device") or not config.get("roots"):
@@ -388,7 +418,7 @@ def collect(config, *, resume=None, workers=1):
             run_id = resume
             for name in ("groups", "journals", "staging"):
                 _check_folder(dest / name)
-        return _execute(profile, dest, run_id, workers)
+        return _execute(profile, dest, run_id, workers, progress)
 
 
 def main():

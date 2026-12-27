@@ -131,6 +131,53 @@ def test_raw_dfr_and_long_path(job, tmp_path):
     assert len({p.parent for p in (tmp_path / "out/groups").rglob("*.dfr")}) == 1
 
 
+def test_empty_dfr_never_reported_as_complete(job, tmp_path):
+    (tmp_path / "source/empty.dfr").touch()
+    report = collect(job)
+    assert report["status"] == "incomplete"
+    assert report["counts"]["review"] == 1
+    assert not list((tmp_path / "out/groups").rglob("*.dfr"))
+    assert verify(job["destination"]) == report
+
+
+def test_progress_and_selective_content_reads(job, tmp_path):
+    source = tmp_path / "source"
+    for name in ("notes.txt", "x.dfr", "extra.brs"):
+        (source / name).write_bytes(b"not requested")
+    with zipfile.ZipFile(source / "data.zip", "w") as z:
+        z.writestr("ignored.brs", b"outside profile")
+        z.writestr("test.cfg", b"test")
+        z.writestr("test.dat", b"data")
+    events = []
+    from osc_tools.io.inventory import inspect_file
+    with patch("osc_tools.io.inventory.inspect_file", wraps=inspect_file) as inspect:
+        report = collect(dict(job, formats=["pair"]), progress=events.append)
+    hashed = {call.args[0].name for call in inspect.call_args_list if call.kwargs["hashes"]}
+    assert hashed == {"one.cfg", "one.dat", "test.cfg", "test.dat"}
+    assert report["status"] == "complete" and report["counts"]["copied"] == 2
+    assert events[0]["phase"] == "start" and events[-1]["phase"] == "finished"
+    assert events[0]["counts"]["copied"] == 0
+    assert events[-1]["counts"] == report["counts"]
+    assert events[-1]["scanned"] == 9
+    checks = []
+    assert verify(job["destination"], progress=checks.append) == report
+    assert [e["checked"] for e in checks[:-1]] == list(range(checks[-1]["total"] + 1))
+    assert checks[-1]["phase"] == "verified"
+
+
+def test_reordered_roots_with_different_alias_names(job, tmp_path):
+    other = tmp_path / "alias"
+    other.mkdir()
+    for suffix in ("cfg", "dat"):
+        shutil.copyfile(tmp_path / "source" / ("one." + suffix), other / ("two." + suffix))
+    job["roots"]["alias"] = str(other)
+    result = collect(job)
+    job["roots"] = dict(reversed(job["roots"].items()))
+    repeated = collect(job, resume=result["run_id"])
+    assert repeated["status"] == "complete"
+    assert repeated["counts"]["verified"] == repeated["counts"]["aliases"] == 1
+
+
 def test_missing_archiver_is_visible(job, tmp_path):
     (tmp_path / "source/a.7z").write_bytes(b"7z\xbc\xaf\x27\x1c")
     with patch("osc_tools.io.archive_reader.shutil.which", return_value=None), \
@@ -195,15 +242,18 @@ def test_portable_archive_cli_python_and_001(tmp_path, job):
 import json, sys
 from pathlib import Path
 book = json.loads(next(Path.cwd().glob('001*')).read_text(encoding='utf8'))
-for cell in book['cells']:
-    if cell['cell_type'] == 'code':
-        exec(''.join(cell['source']))
-        if cell['id'] == 'config':
-            mode = 'new'
-            config = json.loads(Path('config.json').read_text())
-        if cell['id'] == 'new':
-            mode = 'resume'
-            run_id = result['run_id']
+cells = {c['id']: ''.join(c['source']) for c in book['cells'] if c['cell_type'] == 'code'}
+for code in cells.values():
+    exec(code)
+assert not mode and 'result' not in globals()
+for action in ('new', 'resume', 'verify'):
+    params = cells['config'].replace('mode = ""', 'mode = ' + repr(action))
+    exec(params.replace('settings_file = ""', 'settings_file = "config.json"'))
+    exec(cells['new'])
+    exec(cells['resume'])
+    assert result['status'] == 'complete'
+    if action == 'new':
+        assert result['counts']['copied'] == 2
 assert result['counts']['verified'] == 2
 assert Path(collection.__file__).resolve().is_relative_to(Path.cwd())
 assert not {'numpy','polars','tqdm','torch'} & set(sys.modules)

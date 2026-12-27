@@ -177,7 +177,7 @@ def _group(kind, parts):
         status = "needs_header_grouping"
     elif kind in {"archive", "trend", "other", "in", "volume"}:
         status = "outside_profile"
-    if status == "complete" and any(not f.get("size") for f in parts):
+    if status in {"complete", "needs_header_grouping"} and any(not f.get("size") for f in parts):
         status = "empty"
     decoder = "none"
     if kind in {"pair", "cff"}:
@@ -198,8 +198,13 @@ def _group(kind, parts):
     return group
 
 
-def inventory(root, policy=None, *, extraction_root=None, extracted=None):
-    """Yield file, group and error events. Archive mode is skip, list or nested."""
+def inventory(root, policy=None, *, extraction_root=None, extracted=None,
+              hash_kinds=None, on_file=None):
+    """Yield file, group and error events. Limit content I/O for selective collection.
+
+    With hash_kinds omitted, preserve full inventory hashing. on_file is called
+    before buffering a folder's entries, including for large flat folders.
+    """
     if (extraction_root is None) != (extracted is None):
         raise ValueError("provide both extraction directory and lookup")
     options = dict(policy or {})
@@ -215,6 +220,9 @@ def inventory(root, policy=None, *, extraction_root=None, extracted=None):
     reader = ArchiveReader(**options) if mode != "skip" else None
     remaining = reader.max_members if reader else 0
     errors = (OSError, ValueError, RuntimeError, zipfile.BadZipFile, subprocess.SubprocessError, EOFError)
+
+    def selected(kind):
+        return hash_kinds is None or kind in hash_kinds or (kind == "config" and "ndr" in hash_kinds)
 
     def members(path, chain):
         nonlocal remaining
@@ -239,6 +247,8 @@ def inventory(root, policy=None, *, extraction_root=None, extracted=None):
             counts[item["name"].replace("\\", "/").casefold()] += 1
         for item in items:
             name = item["name"].replace("\\", "/")
+            if on_file and not item["directory"]:
+                on_file()
             record = dict(event="file", path=name, chain=chain, size=item["size"],
                           opened=False, extracted=False)
             if not safe_archive_member(name) or item["link"] or item["encrypted"]:
@@ -254,7 +264,8 @@ def inventory(root, policy=None, *, extraction_root=None, extracted=None):
                 record["error"] = "volume_not_supported"
             elif kind == "archive" and (mode == "list" or len(chain) >= depth):
                 record["error"] = "nested_not_scanned"
-            elif kind == "archive" or (mode == "nested" and (hashes or prefix) and kind != "other"):
+            elif kind == "archive" or (mode == "nested" and (hashes or prefix)
+                                       and kind != "other" and selected(kind)):
                 try:
                     temp = Path(extraction_root or tempfile.gettempdir()).resolve()
                     if system_path(temp).is_relative_to(base.resolve()):
@@ -282,10 +293,12 @@ def inventory(root, policy=None, *, extraction_root=None, extracted=None):
             if error:
                 yield dict(event="error", path=relative, chain=[], error=error)
                 continue
-            item = dict(event="file", path=relative, chain=[],
-                        **inspect_file(path, hashes=hashes, header_bytes=prefix))
-            entries.append(item)
             kind = _slot(path.name)[0]
+            if on_file:
+                on_file()
+            item = dict(event="file", path=relative, chain=[],
+                        **inspect_file(path, hashes=hashes and selected(kind), header_bytes=prefix))
+            entries.append(item)
             if kind == "volume":
                 item["error"] = "volume_not_supported"
             elif kind == "archive":
