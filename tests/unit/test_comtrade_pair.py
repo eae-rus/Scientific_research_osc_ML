@@ -134,10 +134,10 @@ def test_two_field_header_and_nanosecond_clock(pair):
 
 def test_failed_reopen_does_not_publish_or_leave_files(pair, monkeypatch):
     path, stage = pair
-    def fail(_):
+    def fail(cfg, dat):
         raise OSError("readback failed")
 
-    monkeypatch.setattr("osc_tools.io.comtrade_pair.load_oscillogram", fail)
+    monkeypatch.setattr("osc_tools.io.comtrade_pair._read_pair", fail)
     with pytest.raises(OSError, match="readback failed"):
         prepare_one(path, "closed", stage)
     assert not list(stage.iterdir())
@@ -211,3 +211,28 @@ def test_independent_conversion_verifier_detects_tampering(pair, offset, reason)
     dat.write_bytes(buf)
     with pytest.raises(ValueError, match=reason):
         verify_one(source, output, "float32-exact")
+
+
+@pytest.mark.parametrize("profile", ["closed-full", "anonymous"])
+def test_explicit_cp1251_1999(pair, profile):
+    src, stage = pair
+    raw = (src.read_bytes().replace(b"2013", b"1999").replace(b"+3,+3\r\n0,0\r\n", b"")
+           .replace(b"SECRET", "Ток".encode("cp1251")))
+    src.write_bytes(raw)
+    with pytest.raises(UnicodeDecodeError):
+        prepare_one(src, profile, stage)
+    with pytest.raises(ValueError, match="unsupported CFG encoding"):
+        prepare_one(src, profile, stage, encoding="auto")
+    result = prepare_one(src, profile, stage, encoding="cp1251")
+    out = result["output"]
+    check = verify_one(src, out, profile, encoding="cp1251")
+    assert check["source_encoding"] == "cp1251"
+    assert parse_cfg(out.read_bytes(), check["output_encoding"]).revision == "1999"
+    assert out.with_suffix(".dat").read_bytes() == src.with_suffix(".dat").read_bytes()
+    if profile == "closed-full":
+        assert out.read_bytes() == raw
+    else:
+        assert check["output_encoding"] == "utf-8-sig"
+        assert "Ток" not in out.read_text(encoding="utf8")
+    with pytest.raises(ValueError, match="conversion requires UTF-8"):
+        prepare_one(src, "float32-exact", stage, encoding="cp1251")

@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from fractions import Fraction
 from hashlib import sha256
+from io import BytesIO, StringIO
 from pathlib import Path
 import re
 import os
@@ -15,7 +16,7 @@ import tempfile
 
 import numpy as np
 
-from .oscillogram import load_oscillogram
+from osc_tools.core.comtrade_custom import Comtrade
 from .inventory import system_path
 
 
@@ -338,10 +339,14 @@ def _verify_numeric(cfg, source, output):
                 max_time_error_ticks=0, first_max_sample=1)
 
 
-def _plan(source, profile):
+def _plan(source, profile, encoding):
     cfg_path, dat_path = pair_paths(source)
     raw, dat = cfg_path.read_bytes(), dat_path.read_bytes()
-    cfg = parse_cfg(raw)
+    _require(encoding in ("utf-8-sig", "cp1251"), "unsupported CFG encoding")
+    if encoding == "cp1251":
+        _require(not raw.startswith(b"\xef\xbb\xbf"), "conflicting UTF-8 BOM")
+        _require(profile != "float32-exact", "conversion requires UTF-8 CFG")
+    cfg = parse_cfg(raw, encoding)
     audit = inspect_dat(cfg, dat)
     _require(cfg.sections == 1, "diagnostics only for zero or multiple rates")
     if profile == "float32-exact":
@@ -361,9 +366,19 @@ def _plan(source, profile):
     return cfg, _planned_cfg(raw, cfg, profile), dat, audit
 
 
-def verify_one(source, output, profile):
+def _read_pair(cfg, dat):
+    """Use the independent reader without locale defaults or decoding opaque sidecars."""
+    rec = Comtrade()
+    rec.read(StringIO("".join(cfg.lines)), StringIO(dat.decode("ascii")) if cfg.kind == "ASCII" else BytesIO(dat))
+    names = [line.split(",")[1].strip() for line in cfg.lines[2:2+cfg.analog+cfg.digital]]
+    _require([n.strip() for n in rec.analog_channel_ids + rec.status_channel_ids] == names,
+             "reader channel order mismatch")
+    return rec
+
+
+def verify_one(source, output, profile, *, encoding="utf-8-sig"):
     """Verify a standalone staged pair. Results are private even for anonymous candidates."""
-    cfg, expected, dat, audit = _plan(source, profile)
+    cfg, expected, dat, audit = _plan(source, profile, encoding)
     cfg_path, dat_path = pair_paths(output)
     companions = _companions(source) if profile == "closed-full" else {}
     expected_files = {cfg_path, dat_path}
@@ -379,7 +394,7 @@ def verify_one(source, output, profile):
     _require(expected == raw, "CFG differs from plan")
     if profile != "float32-exact" or cfg.kind == "FLOAT32":
         _require(sha256(dat).digest() == sha256(copied).digest(), "DAT changed")
-    parsed = parse_cfg(raw)
+    parsed = parse_cfg(raw, encoding if profile in ("closed", "closed-full") else "utf-8-sig")
     _require(parsed.delay_ns == (0 if profile in ("legacy", "anonymous") else cfg.delay_ns),
              "trigger delay mismatch")
     target_audit = inspect_dat(parsed, copied)
@@ -389,7 +404,7 @@ def verify_one(source, output, profile):
         if cfg.kind != "FLOAT32":
             audit = dict(audit, padding_rows=0)
     _require(target_audit == audit, "clock or layout changed")
-    left, right = load_oscillogram(source), load_oscillogram(output)
+    left, right = _read_pair(cfg, dat), _read_pair(parsed, copied)
     for rec in (left, right):
         _require(rec.total_samples == audit["samples"] and len(rec.analog) == cfg.analog
                  and len(rec.status) == cfg.digital, "reader layout mismatch")
@@ -398,6 +413,8 @@ def verify_one(source, output, profile):
     for x, y in zip(left.status, right.status):
         _require(np.array_equal(x, y), "digital mismatch")
     return dict(profile=profile, clock=audit, delay_ns=cfg.delay_ns, output_delay_ns=parsed.delay_ns,
+                **({"source_encoding": encoding, "output_encoding": parsed.encoding}
+                   if encoding != "utf-8-sig" else {}),
                 **({"companions": {k: sha256(v).hexdigest() for k, v in companions.items()}}
                    if profile == "closed-full" else {}),
                 **({"numeric": numeric, "source_dat_sha256": sha256(dat).hexdigest()}
@@ -406,10 +423,10 @@ def verify_one(source, output, profile):
                 analog_count=cfg.analog, digital_count=cfg.digital, publish=False)
 
 
-def prepare_one(group, profile, staging):
+def prepare_one(group, profile, staging, *, encoding="utf-8-sig"):
     """Stage one pair under an opaque content ID. Never modify the original pair."""
     source = system_path(group)
-    cfg, planned, dat, _ = _plan(source, profile)
+    cfg, planned, dat, _ = _plan(source, profile, encoding)
     if profile == "float32-exact":
         dat = _float32_dat(cfg, dat)
     root = system_path(staging).resolve(strict=True)
@@ -432,7 +449,7 @@ def prepare_one(group, profile, staging):
         if profile in ("anonymous", "delay-preview"):
             for q in folder.iterdir():
                 os.utime(q, (946684800, 946684800))
-        report = verify_one(source, candidate, profile)
+        report = verify_one(source, candidate, profile, encoding=encoding)
         if target.exists() or target.is_symlink():
             raise FileExistsError("staging collision")
         folder.rename(target)
