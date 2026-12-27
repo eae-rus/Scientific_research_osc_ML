@@ -10,7 +10,7 @@ import zipfile
 
 import pytest
 
-from osc_tools.io.collection import collect, verify
+from osc_tools.io.collection import collect, verify, restore_sources, _source_path
 from osc_tools.io.inventory import system_path
 
 
@@ -207,6 +207,30 @@ def test_transfer_verifier(job, tmp_path):
     next((root / "groups").rglob("*.cfg")).write_bytes(b"wrong")
     with pytest.raises(ValueError):
         verify(root)
+
+
+def test_original_paths_and_offline_recovery(job, tmp_path):
+    source = tmp_path / "source"
+    with zipfile.ZipFile(source / "data.zip", "w") as z:
+        z.writestr("folder/alias.cfg", b"config")
+        z.writestr("folder/alias.dat", b"signal")
+    out = tmp_path / "out"
+    report = collect(job)
+    table = json.loads((out / "_hash_table.json").read_text(encoding="utf8"))
+    key, = table
+    assert table[key] == ["one.cfg", str(source / "one.cfg")]
+    paths = json.loads((out / "_source_paths.json").read_text(encoding="utf8"))
+    assert set(paths[key]) == {table[key][1], str(source / "data.zip") + "!/folder/alias.cfg"}
+    source.rename(tmp_path / "offline")
+    recovered = restore_sources(out)
+    for name in ("_hash_table.json", "_source_paths.json", "conflicts.json"):
+        assert (out / name).read_bytes() == (recovered / name).read_bytes()
+    assert verify(out) == report
+
+
+def test_unc_original():
+    part = {"path": "подстанция/a.cfg", "chain": []}
+    assert _source_path(r"\\?\UNC\server\share", part) == r"\\server\share\подстанция\a.cfg"
 
 
 def test_portable_archive_cli_python_and_001(tmp_path, job):

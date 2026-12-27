@@ -38,7 +38,7 @@ def build(destination):
         z.writestr("inside/another.dat", b"1,0,2\r\n")
     for name, config in {
         "sample.json": dict(device="demo", roots={"demo": "sample"}, destination="sample-output"),
-        "config.example.json": dict(device="", roots={"raw": "", "exports": "", "new": ""}, destination="")
+        "config.example.json": dict(device="", roots={"source_1": ""}, destination="")
     }.items():
         (destination / name).write_text(json.dumps(config, indent=2), encoding="utf8")
     files = {p.relative_to(destination).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()

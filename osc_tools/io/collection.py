@@ -5,7 +5,7 @@ from contextlib import contextmanager, ExitStack
 import hashlib
 import json
 import os
-from pathlib import Path, PurePosixPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import shutil
 import tempfile
 import time
@@ -206,12 +206,50 @@ def _origin(group):
                       [(p["chain"], p["path"]) for p in group["components"]]])
 
 
+def _source_path(root, part):
+    """Format the original path even when a Windows run is read on another OS."""
+    if root.startswith("\\\\?\\UNC\\"):
+        root = "\\\\" + root[8:]
+    else:
+        root = root.removeprefix("\\\\?\\")
+    base = PureWindowsPath(root) if PureWindowsPath(root).drive else PurePosixPath(root)
+    outer, *nested = [*part["chain"], part["path"]]
+    return "!/".join([str(base / outer), *nested])
+
+
+def _remember(group, roots, sources):
+    kind = group["kind"]
+    main = {"pair": ".cfg", "parma": ".do", "ndr": "f0"}.get(kind)
+    for part in group["components"]:
+        if main and part["role"] != main:
+            continue
+        md5 = part["md5"] if kind == "ekra-dfr" else group["candidate_md5"]
+        path = _source_path(roots[group["root"]], part)
+        sources[md5].append((group["component_id"], PurePosixPath(part["path"]).name, path))
+
+
+def _source_tables(sources, ready):
+    legacy, paths, conflicts = {}, {}, []
+    for md5, rows in sources.items():
+        valid = [(key, name, path) for key, name, path in rows if key in ready]
+        if not valid:
+            continue
+        paths[md5] = sorted({path for _, _, path in valid})
+        if len({(key, name if ready[key] == "ekra-dfr" else None)
+                for key, name, _ in valid}) > 1:
+            conflicts.append(md5)
+        else:
+            _, name, path = min(valid, key=lambda row: ("!/" in row[2], row[2]))
+            legacy[md5] = [name, path]
+    return legacy, paths, sorted(conflicts)
+
+
 def _execute(profile, dest, run_id, workers, progress):
     started = time.perf_counter()
     previous = _validate_previous(dest / "journals", run_id)
     counts = Counter(files=0, groups=0, copied=0, verified=0, aliases=0, written_bytes=0,
                      excluded=0, failed=0, review=0, issues=0)
-    seen, known, legacy, conflicts = set(), set(), {}, set()
+    seen, known, sources, ready = set(), set(), defaultdict(list), {}
     attempt = uuid.uuid4().hex
     summary = dict(run_id=run_id, attempt=attempt, status="running", workers=workers,
                    formats=profile["formats"], profile=PROFILE)
@@ -254,6 +292,7 @@ def _execute(profile, dest, run_id, workers, progress):
                     key = group["component_id"]
                     seen.add(_origin(group))
                     if key in known:
+                        _remember(group, profile["roots"], sources)
                         counts["aliases"] += 1
                         write("origin", group)
                         continue
@@ -276,14 +315,8 @@ def _execute(profile, dest, run_id, workers, progress):
                 if state == "copied":
                     counts["written_bytes"] += sum(p["size"] for p in parts)
                 notify("copy", group["root"])
-                main = {"pair": ".cfg", "parma": ".do", "ndr": "f0"}.get(group["kind"])
-                for part, path in zip(parts, paths):
-                    if group["kind"] != "ekra-dfr" and main and part["role"] != main:
-                        continue
-                    md5 = part["md5"] if group["kind"] == "ekra-dfr" else group["candidate_md5"]
-                    if md5 in legacy:
-                        conflicts.add(md5)
-                    legacy.setdefault(md5, [PurePosixPath(path).name, str(dest / path)])
+                ready[key] = group["kind"]
+                _remember(group, profile["roots"], sources)
         for missed in previous - seen:
             write("missing_previous", {"origin": missed})
             counts["issues"] += 1
@@ -297,15 +330,17 @@ def _execute(profile, dest, run_id, workers, progress):
         if not counts["copied"] and not counts["verified"]:
             counts["issues"] += 1
             write("no_verified_groups", {})
+        legacy, paths, conflicts = _source_tables(sources, ready)
         counts["legacy_conflicts"] = len(conflicts)
-        _write(dest / "_hash_table.json", {k: v for k, v in legacy.items() if k not in conflicts})
-        _write(dest / "conflicts.json", sorted(conflicts))
+        _write(dest / "_hash_table.json", legacy)
+        _write(dest / "_source_paths.json", paths)
+        _write(dest / "conflicts.json", conflicts)
         summary.update(status="incomplete" if counts["issues"] else "complete",
                        counts=counts, seconds=round(time.perf_counter() - started, 4))
         write("finished", summary)
         os.fsync(stream.fileno())
     notify("manifest")
-    for path in [dest / "run.json", dest / "_hash_table.json", dest / "conflicts.json",
+    for path in [dest / "run.json", dest / "_hash_table.json", dest / "_source_paths.json", dest / "conflicts.json",
                  *(dest / "journals").glob("*.jsonl")]:
         checksums[path.relative_to(dest).as_posix()] = _digest(path)
     _write(dest / "SHA256.json", checksums)
@@ -360,6 +395,31 @@ def verify(destination, *, progress=None):
     if progress:
         progress(dict(phase="verified", checked=total, total=total))
     return report
+
+
+def restore_sources(destination, *, progress=None):
+    """Export original locations beside a verified run. Never open the original inputs."""
+    report = verify(destination, progress=progress)
+    dest = system_path(destination)
+    roots = json.loads((dest / "run.json").read_text(encoding="utf8"))["profile"]["roots"]
+    sources, ready = defaultdict(list), {}
+    with (dest / "journals" / (report["attempt"] + ".jsonl")).open(encoding="utf8") as stream:
+        for line in stream:
+            entry = json.loads(line)
+            if entry["state"] in {"copied", "verified", "origin"}:
+                group = entry["data"]
+                _remember(group, roots, sources)
+                if entry["state"] != "origin":
+                    ready[group["component_id"]] = group["kind"]
+    table, paths, conflicts = _source_tables(sources, ready)
+    if set(table) != set(json.loads((dest / "_hash_table.json").read_text(encoding="utf8"))):
+        raise ValueError("source keys differ from original run")
+    output = dest.with_name(dest.name + "-sources")
+    output.mkdir(exist_ok=False)
+    _write(output / "_hash_table.json", table)
+    _write(output / "_source_paths.json", paths)
+    _write(output / "conflicts.json", conflicts)
+    return output
 
 
 def collect(config, *, resume=None, workers=1, progress=None):
