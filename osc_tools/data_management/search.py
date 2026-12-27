@@ -2,7 +2,7 @@
 import os
 import shutil
 import json
-from .oscillogram_search import SafeOscillogramSearch
+from .oscillogram_search import SafeOscillogramSearch, digest_file
 
 
 class SearchOscillograms(SafeOscillogramSearch):
@@ -92,19 +92,21 @@ class SearchOscillograms(SafeOscillogramSearch):
             print(f"Ошибка: Не удалось записать результаты в файл: {output_json_path}")
     
 
-    def organize_oscillograms_by_terminal(self, source_dir: str, dest_dir: str, terminal_list: list, terminal_oscillogram_names: dict, is_hashes: bool = True) -> None:
+    def organize_oscillograms_by_terminal(self, source_dir: str, dest_dir: str, terminal_list: list | None, terminal_oscillogram_names: dict, is_hashes: bool = True) -> None:
         """
         Копирует осциллограммы, структурируя их по номерам терминалов.
           
         Args:
             source_dir (str): исходный каталог.
             dest_dir (str): каталог для сохранения скопированных файлов.
-            terminal_list (list): список имен терминалов.
+            terminal_list (list): список имён терминалов. None и пустой список ничего не копируют.
             terminal_oscillogram_names (dict): словарь для хранения терминалов и хеш-имен осциллограмм.
             is_hashes (bool): использовать ли хеш-имена.
         Returns:
             None
         """
+        if not terminal_list:
+            return
         from tqdm import tqdm
         osc_terminal_dict = {}  # словарь для хранения имен осциллограмм и их принадлежности к терминалам
         # Функция, которая формирует обратный список к словарю osc_name_dict (из "терминал -> имя осциллограммы" в "имя осциллограммы -> терминал")
@@ -125,8 +127,7 @@ class SearchOscillograms(SafeOscillogramSearch):
                             dat_file = file[:-4] + self.DAT_EXTENSION
                             dat_path = os.path.join(root, dat_file)
                             try:
-                                with open(dat_path, 'rb') as f:
-                                    file_name = hashlib.md5(f.read()).hexdigest()
+                                file_name = digest_file(dat_path, 'md5')
                             except FileNotFoundError:
                                 continue  # пропустить, если .dat файл не найден
 

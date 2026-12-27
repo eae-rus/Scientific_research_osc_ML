@@ -1,5 +1,6 @@
-"""Read-only preprocessing inventory. Only --details includes private identifiers."""
+"""Use python -m scripts.preprocessing. All detailed output is private."""
 import argparse
+from contextlib import nullcontext
 from collections import Counter, defaultdict
 import csv
 import hashlib
@@ -265,13 +266,72 @@ def baseline(config, details=False):
     return report
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["baseline"])
-    parser.add_argument("--config", required=True)
-    parser.add_argument("--details", action="store_true", help="Private output with paths and keys")
+    commands = parser.add_subparsers(dest="command", required=True)
+    report = commands.add_parser("baseline")
+    report.add_argument("--config", required=True)
+    report.add_argument("--details", action="store_true", help="Private output with paths and keys")
+    snapshot = commands.add_parser("wave_files", help="Private JSONL with component hashes")
+    snapshot.add_argument("--config", required=True)
+    snapshot.add_argument("--prior", help="Trusted prefix of a previous local snapshot")
+    snapshot.add_argument("--workers", type=int, default=1)
+    reconcile = commands.add_parser("coverage", help="Private CSV for the October delivery")
+    reconcile.add_argument("--config", required=True)
+    reconcile.add_argument("--manifest", help="Trusted local wave_files JSONL")
+    for command in ("inventory", "plan_import"):
+        scan = commands.add_parser(command, help="Private JSONL, relative paths included")
+        scan.add_argument("root")
+        scan.add_argument("--hashes", action="store_true")
+        scan.add_argument("--header-bytes", type=int, default=0)
+        scan.add_argument("--archives", choices=["skip", "list", "nested"], default="skip")
+        scan.add_argument("--max-depth", type=int, default=2)
+        if command == "plan_import":
+            scan.add_argument("--old-index", required=True)
     args = parser.parse_args()
-    try:
+    if args.command == "baseline":
         print(json.dumps(baseline(read_json(args.config), args.details), sort_keys=True))
+        return 0
+    if args.command in {"coverage", "wave_files"}:
+        if not sys.stdout.isatty() and hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8", newline="")
+        from osc_tools.io.coverage import checked_records, coverage, wave_files
+        config = read_json(args.config)
+        if args.command == "wave_files":
+            failed = False
+            source = open(args.prior, encoding="utf-8-sig") if args.prior else nullcontext(())
+            with source as prior:
+                for record in wave_files(config, prior=prior, workers=args.workers):
+                    failed |= "error" in record
+                    print(json.dumps(record))
+            return 2 if failed else 0
+        indices = [index(config["tables"][k]) for k in "ABD"]
+        if args.manifest:
+            with open(args.manifest, encoding="utf-8-sig") as stream:
+                counts = coverage(checked_records(config, stream), *indices, sys.stdout)
+        else:
+            counts = coverage(wave_files(config), *indices, sys.stdout)
+        print(json.dumps(counts, sort_keys=True), file=sys.stderr)
+        return 2 if counts.get("read_errors") else 0
+
+    from osc_tools.io.inventory import inventory, plan_import
+    policy = {key: getattr(args, key) for key in ("hashes", "header_bytes", "archives", "max_depth")}
+    events = inventory(args.root, policy)
+    if args.command == "plan_import":
+        events = plan_import(events, index(args.old_index))
+    incomplete = False
+    for event in events:
+        if "error" in event or event.get("ambiguous") or event.get("status") in {
+            "missing_cfg", "missing_dat", "missing_do", "missing_config", "orphan_config",
+            "orphan_sidecar", "empty", "ambiguous", "unreadable", "check_parts"
+        }:
+            incomplete = True
+        print(json.dumps(event, sort_keys=True))
+    return 2 if incomplete else 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
     except (OSError, ValueError, KeyError, TypeError, csv.Error) as exc:
-        sys.exit(f"baseline failed ({type(exc).__name__}). Check local inputs and table schemas.")
+        sys.exit(f"Preprocessing failed ({type(exc).__name__}). Check local inputs and table schemas.")
