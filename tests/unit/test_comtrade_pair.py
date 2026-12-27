@@ -1,4 +1,6 @@
-"""Contracts for the staged copy-only writer."""
+"""Contracts for verified COMTRADE copies and exact FLOAT32 conversion."""
+from hashlib import sha256
+import os
 import struct
 
 import pytest
@@ -21,6 +23,43 @@ def pair(tmp_path):
     path.with_suffix(".dat").write_bytes(b"1,0,3,0\n2,1000,2,1\n3,2000,0,0\n")
     path.with_suffix(".hdr").write_bytes(b"SECRET")
     return path, stage
+
+
+def test_private_companions_and_variants(pair):
+    src, stage = pair
+    src.with_suffix(".INF").write_bytes(b"SECRET\xff")
+    src.with_suffix(".xml").write_bytes(b"<SECRET/>")
+    result = prepare_one(src, "closed-full", stage)
+    out = result["output"]
+    assert set(result["companions"]) == {".hdr", ".inf", ".xml"}
+    for role, digest in result["companions"].items():
+        assert sha256(out.with_suffix(role).read_bytes()).hexdigest() == digest
+    src.with_suffix(".hdr").write_bytes(b"changed")
+    with pytest.raises(ValueError, match="companion mismatch"):
+        verify_one(src, out, "closed-full")
+    assert prepare_one(src, "closed-full", stage)["output"] != out
+    assert out.with_suffix(".hdr").read_bytes() == b"SECRET"
+    src.with_suffix(".extra").write_bytes(b"SECRET")
+    with pytest.raises(ValueError, match="unclassified"):
+        prepare_one(src, "closed-full", stage)
+
+
+@pytest.mark.parametrize("profile", ["anonymous", "delay-preview"])
+def test_redaction_boundary(pair, profile):
+    src, stage = pair
+    src.with_suffix(".INF").write_bytes(b"SECRET")
+    src.with_suffix(".xml").write_bytes(b"SECRET")
+    src.write_bytes(src.read_bytes().replace(b",A,SECRET", b",SECRET,SECRET"))
+    out = prepare_one(src, profile, stage)["output"]
+    assert {p.name for p in out.parent.iterdir()} == {"record.cfg", "record.dat"}
+    assert all(b"SECRET" not in p.read_bytes() for p in out.parent.iterdir())
+    out.with_suffix(".hdr").write_bytes(b"SECRET")
+    with pytest.raises(ValueError, match="unexpected sidecar"):
+        verify_one(src, out, profile)
+    out.with_suffix(".hdr").unlink()
+    os.utime(out, (946684800, 946684800.5))
+    with pytest.raises(ValueError, match="unsafe mtime"):
+        verify_one(src, out, profile)
 
 
 @pytest.mark.parametrize("profile", ["anonymous", "closed", "legacy", "delay-preview"])
@@ -102,3 +141,73 @@ def test_failed_reopen_does_not_publish_or_leave_files(pair, monkeypatch):
     with pytest.raises(OSError, match="readback failed"):
         prepare_one(path, "closed", stage)
     assert not list(stage.iterdir())
+
+
+@pytest.mark.parametrize("kind,code", [("ASCII", None), ("BINARY", "h"), ("FLOAT32", "f")])
+def test_exact_float32_preserves_calibration_clock_and_edges(pair, kind, code):
+    source, stage = pair
+    cfg = source.read_bytes().replace(b"ASCII", kind.encode()).replace(
+        b"A,2,1,0,", b"A,2,1,35,").replace(b"10,1,S", b"10,1,P")
+    source.write_bytes(cfg)
+    if code:
+        source.with_suffix(".dat").write_bytes(b"".join(
+            struct.pack("<II"+code+"H", i+1, i*1000, v, int(i == 1) | (0x8000 if code == "h" else 0))
+            for i, v in enumerate([3, 2, 0])))
+    report = prepare_one(source, "float32-exact", stage)
+    output = report["output"]
+    assert output.read_bytes() == cfg.replace(kind.encode(), b"FLOAT32")
+    assert report["source_dat_sha256"] == sha256(source.with_suffix(".dat").read_bytes()).hexdigest()
+    assert report["dat_sha256"] == sha256(output.with_suffix(".dat").read_bytes()).hexdigest()
+    assert report["numeric"]["edges"] == [2] and report["numeric"]["missing"] == [0]
+    assert output.with_suffix(".dat").read_bytes() == b"".join(
+        struct.pack("<IIfH", i+1, i*1000, v, int(i == 1)) for i, v in enumerate([3, 2, 0]))
+    assert not report["publish"]
+
+
+@pytest.mark.parametrize("field", [b"0.1", b"16777217", b"1.00000000000000001", b"99999"])
+def test_float32_blocks_loss_before_staging(pair, field):
+    source, stage = pair
+    dat = source.with_suffix(".dat")
+    dat.write_bytes(dat.read_bytes().replace(b",3,", b"," + field + b","))
+    with pytest.raises(ValueError, match="lossy|missing"):
+        prepare_one(source, "float32-exact", stage)
+    assert not list(stage.iterdir())
+
+
+def test_float32_nan_copy(pair):
+    source, stage = pair
+    source.write_bytes(source.read_bytes().replace(b"ASCII", b"FLOAT32"))
+    raw = b"".join(struct.pack("<IIfH", i+1, i*1000, v, 0)
+                   for i, v in enumerate([1., float("nan"), -3.]))
+    source.with_suffix(".dat").write_bytes(raw)
+    report = prepare_one(source, "float32-exact", stage)
+    assert report["numeric"]["missing"] == [1]
+    with pytest.raises(ValueError, match="unsafe FLOAT32"):
+        prepare_one(source, "anonymous", stage)
+    assert report["output"].with_suffix(".dat").read_bytes() == raw
+
+
+def test_float32_rejects_one_tick_jitter_and_unknown_scale(pair):
+    source, stage = pair
+    dat = source.with_suffix(".dat")
+    original = dat.read_bytes()
+    dat.write_bytes(original.replace(b"1000", b"1001"))
+    with pytest.raises(ValueError, match="irregular DAT clock at sample 2"):
+        prepare_one(source, "float32-exact", stage)
+    dat.write_bytes(original)
+    source.write_bytes(source.read_bytes().replace(b"10,1,S", b"0,1,S"))
+    with pytest.raises(ValueError, match="unconfirmed scale"):
+        prepare_one(source, "float32-exact", stage)
+    assert not list(stage.iterdir())
+
+
+@pytest.mark.parametrize("offset,reason", [(4, "clock"), (8, "analog"), (12, "digital")])
+def test_independent_conversion_verifier_detects_tampering(pair, offset, reason):
+    source, stage = pair
+    output = prepare_one(source, "float32-exact", stage)["output"]
+    dat = output.with_suffix(".dat")
+    buf = bytearray(dat.read_bytes())
+    buf[offset] ^= 1
+    dat.write_bytes(buf)
+    with pytest.raises(ValueError, match=reason):
+        verify_one(source, output, "float32-exact")

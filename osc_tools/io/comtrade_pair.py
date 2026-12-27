@@ -1,13 +1,16 @@
-"""Read-only CFG inspection and verified, copy-only COMTRADE staging.
+"""Read-only CFG inspection and verified COMTRADE staging.
 
 Reports contain original timestamps and must stay private. No dataset publication.
 """
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from decimal import Decimal
+from fractions import Fraction
 from hashlib import sha256
 from pathlib import Path
 import re
 import os
+import struct
 import tempfile
 
 import numpy as np
@@ -171,9 +174,23 @@ def pair_paths(path):
     return path, dats[0]
 
 
+def _companions(source):
+    """Only unambiguous same-stem components of a private COMTRADE group."""
+    path = system_path(source)
+    files = {}
+    for p in path.parent.iterdir():
+        role = p.suffix.lower()
+        if p.stem.casefold() != path.stem.casefold() or role in (".cfg", ".dat"):
+            continue
+        _require(role in (".hdr", ".inf", ".xml"), "unclassified companion")
+        _require(role not in files and not p.is_symlink() and p.is_file(), "unsafe companion")
+        files[role] = p.read_bytes()
+    return dict(sorted(files.items()))
+
+
 def _planned_cfg(raw, cfg, profile):
-    _require(profile in ("closed", "legacy", "anonymous", "delay-preview"), "unknown profile")
-    if profile == "closed":
+    _require(profile in ("closed", "closed-full", "legacy", "anonymous", "delay-preview"), "unknown profile")
+    if profile in ("closed", "closed-full"):
         return raw
     _require(cfg.revision != "1991" and cfg.sections == 1, "unsupported rewrite")
     lines = [line.rstrip("\r\n") for line in cfg.lines]
@@ -202,7 +219,123 @@ def _planned_cfg(raw, cfg, profile):
         lines[i+2] = ",".join(values)
     if cfg.revision == "2013":
         lines[-2:] = ["0,0", "0,0"]
+    # Do not forward arbitrary whitespace or Unicode digits accepted by int().
+    lines[cfg.start_row-3:cfg.start_row] = [
+        lines[cfg.start_row-3].strip(), "1",
+        lines[cfg.start_row-1].split(",")[0].strip() + "," + str(cfg.rates[0][1])]
+    lines[cfg.start_row+2:cfg.start_row+4] = [cfg.kind, lines[cfg.start_row+3].strip()]
     return ("\r\n".join(lines) + "\r\n").encode("utf8")
+
+
+def _float32_layout(cfg):
+    return np.dtype([("clock", "<u4", (2,)), ("values", "<f4", (cfg.analog,)),
+                     ("words", "<u2", ((cfg.digital+15)//16,))])
+
+
+def _float32_dat(cfg, dat):
+    """Keep raw codes, calibration and timestamps. Only explicit conversion changes DAT."""
+    if cfg.kind == "FLOAT32":
+        return dat
+    result = np.zeros(cfg.rates[0][1], dtype=_float32_layout(cfg))
+    if cfg.kind == "BINARY":
+        dtype = np.dtype([("clock", "<u4", (2,)), ("values", "<i2", (cfg.analog,)),
+                          ("words", "<u2", ((cfg.digital+15)//16,))])
+        source = np.frombuffer(dat, dtype=dtype)
+        _require(not np.any(source["values"] == -32768), "ambiguous BINARY missing code")
+        for key in dtype.names:
+            result[key] = source[key]
+        if cfg.digital % 16:
+            result["words"][:, -1] &= (1 << (cfg.digital % 16))-1
+    else:
+        for i, line in enumerate(dat.decode("ascii").splitlines()):
+            parts = line.split(",")
+            result["clock"][i] = int(parts[0]), int(parts[1])
+            for j, field in enumerate(parts[2:2+cfg.analog]):
+                value = Decimal(field.strip())
+                _require(value != 99999, "ambiguous ASCII missing code")
+                with np.errstate(over="ignore"):
+                    stored = np.float32(float(value))
+                _require(Decimal.from_float(float(stored)) == value,
+                         f"lossy FLOAT32 sample {i+1} channel {j+1}")
+                result["values"][i, j] = stored
+            for j, field in enumerate(parts[2+cfg.analog:]):
+                if int(field):
+                    result["words"][i, j//16] |= 1 << (j % 16)
+    return result.tobytes()
+
+
+def _conversion_cfg(cfg, audit):
+    _require(cfg.kind in ("ASCII", "BINARY", "FLOAT32") and cfg.revision == "2013",
+             "FLOAT32 requires the supported 2013 profile")
+    _require(cfg.analog and audit["increasing"] and audit["first"] == 0
+             and audit["last"] < 0xffffffff and audit["max_error_ticks"] <= 1
+             and audit["samples"] >= 2, "unconfirmed clock")
+    for line in cfg.lines[2:2+cfg.analog]:
+        fields = line.split(",")
+        _require(fields[4].strip() and float(fields[5]) != 0 and
+                 float(fields[10]) > 0 and float(fields[11]) > 0, "unconfirmed scale")
+    lines = list(cfg.lines)
+    i = cfg.start_row+2
+    lines[i] = lines[i].replace(cfg.kind, "FLOAT32")
+    return "".join(lines)
+
+
+def _check_conversion_ticks(cfg, dat):
+    """For conversion require a single consistent integer clock rounding rule."""
+    step = (Fraction(10**cfg.precision) / Fraction(cfg.lines[cfg.start_row-1].split(",")[0].strip())
+            / Fraction(cfg.lines[cfg.start_row+3].strip()))
+    if cfg.kind == "ASCII":
+        ticks = (int(line.split(b",", 2)[1]) for line in dat.splitlines())
+    else:
+        stride = 8 + 2*cfg.analog + 2*((cfg.digital+15)//16)
+        ticks = (struct.unpack_from("<I", dat, i+4)[0] for i in range(0, len(dat), stride))
+    floor_ok = nearest_ok = True
+    for i, tick in enumerate(ticks):
+        lower, remainder = divmod(i*step.numerator, step.denominator)
+        floor_ok &= tick == lower
+        nearest_ok &= tick == lower + (2*remainder >= step.denominator)
+        _require(floor_ok or nearest_ok, f"irregular DAT clock at sample {i+1}")
+
+
+def _verify_numeric(cfg, source, output):
+    """Independent row decoder. Compare every raw sample, not only the writer's hash."""
+    a, d = cfg.analog, cfg.digital
+    words = (d+15)//16
+    target = struct.Struct(f"<II{a}f{words}H")
+    if cfg.kind == "ASCII":
+        rows = (line.split(",") for line in source.decode("ascii").splitlines())
+    else:
+        code = "h" if cfg.kind == "BINARY" else "f"
+        rows = struct.iter_unpack(f"<II{a}{code}{words}H", source)
+    missing = [0]*a
+    edges = [0]*d
+    previous = None
+    for n, (before, after) in enumerate(zip(rows, target.iter_unpack(output), strict=True), 1):
+        _require(tuple(map(int, before[:2])) == after[:2], f"clock mismatch at sample {n}")
+        for j, value in enumerate(after[2:2+a]):
+            original = before[2+j]
+            if cfg.kind == "ASCII":
+                original = Decimal(original.strip())
+                _require(original != 99999, "ambiguous ASCII missing code")
+            elif cfg.kind == "BINARY":
+                _require(original != -32768, "ambiguous BINARY missing code")
+            elif original != original:
+                _require(value != value, f"missing mask mismatch at sample {n}")
+                missing[j] += 1
+                continue
+            _require(original == value and abs(value) != float("inf"),
+                     f"analog mismatch at sample {n} channel {j+1}")
+        bits = after[2+a:]
+        for j in range(d):
+            bit = (bits[j//16] >> (j % 16)) & 1
+            original = (int(before[2+a+j]) if cfg.kind == "ASCII" else
+                        (before[2+a+j//16] >> (j % 16)) & 1)
+            _require(bit == original, f"digital mismatch at sample {n} channel {j+1}")
+            if previous is not None and bit != (previous[j//16] >> (j % 16)) & 1:
+                edges[j] += 1
+        previous = bits
+    return dict(missing=missing, edges=edges, analog_tolerance=0, max_analog_error=0,
+                max_time_error_ticks=0, first_max_sample=1)
 
 
 def _plan(source, profile):
@@ -211,7 +344,18 @@ def _plan(source, profile):
     cfg = parse_cfg(raw)
     audit = inspect_dat(cfg, dat)
     _require(cfg.sections == 1, "diagnostics only for zero or multiple rates")
+    if profile == "float32-exact":
+        text = _conversion_cfg(cfg, audit)
+        if cfg.kind != "FLOAT32":
+            _check_conversion_ticks(cfg, dat)
+        encoding = "utf-8-sig" if raw.startswith(b"\xef\xbb\xbf") else "utf8"
+        return cfg, raw if cfg.kind == "FLOAT32" else text.encode(encoding), dat, audit
     if profile in ("anonymous", "delay-preview"):
+        if cfg.kind == "ASCII":
+            _require(re.fullmatch(rb"[0-9eE+., \t\r\n-]+", dat), "unsafe ASCII DAT")
+        if cfg.kind == "FLOAT32":
+            values = np.frombuffer(dat, dtype=_float32_layout(cfg))["values"]
+            _require(np.isfinite(values).all(), "unsafe FLOAT32 DAT")
         _require(audit["increasing"] and audit["first"] == 0 and audit["max_error_ticks"] <= 1
                  and not audit["padding_rows"], "unsafe public DAT")
     return cfg, _planned_cfg(raw, cfg, profile), dat, audit
@@ -221,17 +365,30 @@ def verify_one(source, output, profile):
     """Verify a standalone staged pair. Results are private even for anonymous candidates."""
     cfg, expected, dat, audit = _plan(source, profile)
     cfg_path, dat_path = pair_paths(output)
-    _require(set(cfg_path.parent.iterdir()) == {cfg_path, dat_path}, "unexpected sidecar")
+    companions = _companions(source) if profile == "closed-full" else {}
+    expected_files = {cfg_path, dat_path}
+    for role, data in companions.items():
+        p = cfg_path.with_suffix(role)
+        _require(not p.is_symlink() and p.is_file() and p.read_bytes() == data, "companion mismatch")
+        expected_files.add(p)
+    _require(set(cfg_path.parent.iterdir()) == expected_files, "unexpected sidecar")
     if profile in ("anonymous", "delay-preview"):
-        _require(cfg_path.name == "record.cfg" and dat_path.name == "record.dat", "unsafe basename")
-        _require(all(int(q.stat().st_mtime) == 946684800 for q in (cfg_path, dat_path)), "unsafe mtime")
+        _require({p.name for p in cfg_path.parent.iterdir()} == {"record.cfg", "record.dat"}, "unsafe basename")
+        _require(all(q.stat().st_mtime_ns == 946684800000000000 for q in (cfg_path, dat_path)), "unsafe mtime")
     raw, copied = cfg_path.read_bytes(), dat_path.read_bytes()
     _require(expected == raw, "CFG differs from plan")
-    _require(sha256(dat).digest() == sha256(copied).digest(), "DAT changed")
+    if profile != "float32-exact" or cfg.kind == "FLOAT32":
+        _require(sha256(dat).digest() == sha256(copied).digest(), "DAT changed")
     parsed = parse_cfg(raw)
     _require(parsed.delay_ns == (0 if profile in ("legacy", "anonymous") else cfg.delay_ns),
              "trigger delay mismatch")
-    _require(inspect_dat(parsed, copied) == audit, "clock or layout changed")
+    target_audit = inspect_dat(parsed, copied)
+    numeric = None
+    if profile == "float32-exact":
+        numeric = _verify_numeric(cfg, dat, copied)
+        if cfg.kind != "FLOAT32":
+            audit = dict(audit, padding_rows=0)
+    _require(target_audit == audit, "clock or layout changed")
     left, right = load_oscillogram(source), load_oscillogram(output)
     for rec in (left, right):
         _require(rec.total_samples == audit["samples"] and len(rec.analog) == cfg.analog
@@ -241,7 +398,11 @@ def verify_one(source, output, profile):
     for x, y in zip(left.status, right.status):
         _require(np.array_equal(x, y), "digital mismatch")
     return dict(profile=profile, clock=audit, delay_ns=cfg.delay_ns, output_delay_ns=parsed.delay_ns,
-                dat_sha256=sha256(dat).hexdigest(), cfg_sha256=sha256(raw).hexdigest(),
+                **({"companions": {k: sha256(v).hexdigest() for k, v in companions.items()}}
+                   if profile == "closed-full" else {}),
+                **({"numeric": numeric, "source_dat_sha256": sha256(dat).hexdigest()}
+                   if numeric is not None else {}),
+                dat_sha256=sha256(copied).hexdigest(), cfg_sha256=sha256(raw).hexdigest(),
                 analog_count=cfg.analog, digital_count=cfg.digital, publish=False)
 
 
@@ -249,9 +410,15 @@ def prepare_one(group, profile, staging):
     """Stage one pair under an opaque content ID. Never modify the original pair."""
     source = system_path(group)
     cfg, planned, dat, _ = _plan(source, profile)
+    if profile == "float32-exact":
+        dat = _float32_dat(cfg, dat)
     root = system_path(staging).resolve(strict=True)
     _require(root.is_dir() and not root.is_relative_to(source.resolve().parent), "unsafe staging root")
-    target = root / sha256(sha256(planned).digest() + sha256(dat).digest()).hexdigest()
+    identity = sha256(sha256(planned).digest() + sha256(dat).digest())
+    companions = _companions(source) if profile == "closed-full" else {}
+    for role, data in companions.items():
+        identity.update(role.encode("ascii") + sha256(data).digest())
+    target = root / identity.hexdigest()
     if target.exists() or target.is_symlink():
         raise FileExistsError("staging collision")
     with tempfile.TemporaryDirectory(dir=root) as temp:
@@ -260,6 +427,8 @@ def prepare_one(group, profile, staging):
         candidate = folder / "record.cfg"
         candidate.write_bytes(planned)
         candidate.with_suffix(".dat").write_bytes(dat)
+        for role, data in companions.items():
+            candidate.with_suffix(role).write_bytes(data)
         if profile in ("anonymous", "delay-preview"):
             for q in folder.iterdir():
                 os.utime(q, (946684800, 946684800))
