@@ -1,5 +1,6 @@
 """Read-only discovery. Logical paths never contain the Windows I/O prefix."""
 from collections import defaultdict
+from contextlib import nullcontext
 import hashlib
 import json
 import os
@@ -197,8 +198,10 @@ def _group(kind, parts):
     return group
 
 
-def inventory(root, policy=None):
+def inventory(root, policy=None, *, extraction_root=None, extracted=None):
     """Yield file, group and error events. Archive mode is skip, list or nested."""
+    if (extraction_root is None) != (extracted is None):
+        raise ValueError("provide both extraction directory and lookup")
     options = dict(policy or {})
     mode = options.pop("archives", "skip")
     depth = options.pop("max_depth", 2)
@@ -221,7 +224,9 @@ def inventory(root, policy=None):
         try:
             items = reader.list(path)
         except errors as exc:
-            yield dict(event="error", chain=chain, error=type(exc).__name__)
+            reason = ("missing_7zip" if path.suffix.lower() in {".7z", ".rar"} and
+                      (not reader.seven_zip or isinstance(exc, FileNotFoundError)) else type(exc).__name__)
+            yield dict(event="error", chain=chain, error=reason)
             return
         if len(items) > remaining:
             remaining = 0
@@ -251,11 +256,16 @@ def inventory(root, policy=None):
                 record["error"] = "nested_not_scanned"
             elif kind == "archive" or (mode == "nested" and (hashes or prefix) and kind != "other"):
                 try:
-                    temp = Path(tempfile.gettempdir()).resolve()
+                    temp = Path(extraction_root or tempfile.gettempdir()).resolve()
                     if system_path(temp).is_relative_to(base.resolve()):
                         raise ValueError("temporary directory inside source")
-                    with tempfile.TemporaryDirectory(dir=system_path(temp)) as work:
+                    # A collector owns its temporary tree through verification.
+                    workdir = (tempfile.TemporaryDirectory(dir=system_path(temp)) if extracted is None
+                               else nullcontext(tempfile.mkdtemp(dir=system_path(temp))))
+                    with workdir as work:
                         target = reader.extract(path, item, work)
+                        if extracted is not None:
+                            extracted[tuple(chain), name] = target
                         record["extracted"] = True
                         record.update(inspect_file(target, hashes=hashes, header_bytes=prefix))
                         if kind == "archive":

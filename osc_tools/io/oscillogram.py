@@ -33,11 +33,23 @@ class MissingCompanionError(FileNotFoundError):
     """Связанный файл записи или конфигурации отсутствует либо найден неоднозначно."""
 
 
+def _companions(path: Path, *names: str):
+    wanted = {name.casefold(): [] for name in names}
+    for entry in path.parent.iterdir():
+        key = entry.name.casefold()
+        if key in wanted and entry.is_file():
+            wanted[key].append(entry)
+    result = []
+    for name in names:
+        matches = wanted[name.casefold()]
+        if len(matches) != 1:
+            raise MissingCompanionError(f'Expected one companion {name!r} beside {path}; found {len(matches)}')
+        result.append(matches[0])
+    return tuple(result)
+
+
 def _companion(path: Path, name: str) -> Path:
-    matches = [p for p in path.parent.iterdir() if p.is_file() and p.name.casefold() == name.casefold()]
-    if len(matches) != 1:
-        raise MissingCompanionError(f'Expected one companion {name!r} beside {path}; found {len(matches)}')
-    return matches[0]
+    return _companions(path, name)[0]
 
 
 def iter_oscillograms(root: str | Path):
@@ -187,8 +199,7 @@ def load_oscillogram(path: str | Path, *, wconfig: str | Path | None = None,
         if source.suffix.lower() == '.cff':
             rec.load(str(source))
         else:
-            cfg = _companion(source, source.stem + '.cfg')
-            dat = _companion(source, source.stem + '.dat')
+            cfg, dat = _companions(source, source.stem + '.cfg', source.stem + '.dat')
             rec.load(str(cfg), str(dat))
         return rec
     if kind == 'parma' and source.suffix.lower() != '.do':

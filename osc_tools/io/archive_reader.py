@@ -57,7 +57,10 @@ class ArchiveReader:
             if 'Path' in data:
                 members.append({'name':data['Path'],'size':int(data.get('Size','0')),
                     'directory':data.get('Folder') == '+' or data.get('Attributes','').startswith('D'),
-                    'encrypted':data.get('Encrypted') == '+', 'link':'Symbolic Link' in data or 'Hard Link' in data})
+                    'encrypted':data.get('Encrypted') == '+',
+                    # RAR5 exposes empty link fields even for ordinary files.
+                    'link':any(data.get(k) for k in ('Symbolic Link', 'Hard Link', 'Copy Link'))
+                           or data.get('Alternate Stream') == '+'})
                 if len(members) > self.max_members:
                     raise ValueError('Превышено число элементов архива')
         return members

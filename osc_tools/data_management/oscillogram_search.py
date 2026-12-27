@@ -89,13 +89,12 @@ class SafeOscillogramSearch:
             """Проверить явный сигнал остановки без обращения к пустому callback."""
             return bool(stop_processing_fn and stop_processing_fn())
 
-        def copy_group(path, root, target_base, origin):
+        def copy_group(path, root, target_base, origin, siblings, families, ndr):
             """Связать соседние компоненты и перенести группу без перезаписи байтов."""
             nonlocal count
             kind = recording_type(path.name)
             if kind not in selected or (str(root),str(path)) in handled:
                 return
-            siblings = {p.name.casefold():p for p in path.parent.iterdir() if p.is_file() and not p.is_symlink()}
             main, components = path, [path]
             if kind == TYPE_OSC.COMTRADE_CFG_DAT:
                 data = siblings.get(path.with_suffix('.dat').name.casefold())
@@ -107,11 +106,14 @@ class SafeOscillogramSearch:
             elif kind in {TYPE_OSC.PARMA,TYPE_OSC.PARMA_TO}:
                 extension, prefix = ('.do','.d0') if kind == TYPE_OSC.PARMA else ('.to','.t0')
                 main = siblings.get(path.with_suffix(extension).name.casefold(),path)
-                components = [p for p in siblings.values() if p.stem.casefold() == path.stem.casefold() and
+                components = [p for p in families[path.stem.casefold()] if
                     (p.suffix.lower() == extension or re.fullmatch(re.escape(prefix)+r'\d+',p.suffix.lower()))]
             elif kind == TYPE_OSC.EKRA_NDR:
                 group = re.match(r'(DR\d+)F',path.name,re.I).group(1)
-                components = [p for p in siblings.values() if re.fullmatch(re.escape(group)+r'F[0-3]\.\d+',p.name,re.I) or p.name.lower().startswith('wconfig.')]
+                components = list(ndr[group.casefold(), path.suffix])
+                config = siblings.get('wconfig' + path.suffix)
+                if config:
+                    components.append(config)
                 main = sorted(components,key=lambda p:p.name.casefold())[0]
             components = sorted(components,key=lambda p:p.name.casefold())
             # Обход может встретить D01 раньше DO; источник MD5 должен указывать
@@ -162,7 +164,16 @@ class SafeOscillogramSearch:
             for directory, dirs, files in os.walk(root,followlinks=False):
                 current = Path(directory)
                 dirs[:] = sorted(d for d in dirs if not (current/d).is_symlink() and
-                    (current/d).resolve().is_relative_to(root) and not (current/d).resolve().is_relative_to(destination))
+                    (current/d).resolve().is_relative_to(root) and (depth > 0 or not (current/d).resolve().is_relative_to(destination)))
+                siblings, families, ndr = {}, {}, {}
+                for name in files:
+                    candidate = current / name
+                    if not candidate.is_symlink() and candidate.is_file():
+                        siblings[name.casefold()] = candidate
+                        families.setdefault(candidate.stem.casefold(), []).append(candidate)
+                        match = re.fullmatch(r'(dr\d+)f[0-3]\.\d+', name.casefold())
+                        if match:
+                            ndr.setdefault((match[1], candidate.suffix), []).append(candidate)
                 for name in sorted(files):
                     if stopped():
                         return
@@ -173,7 +184,7 @@ class SafeOscillogramSearch:
                     if is_write_names:
                         notify('Обработка: ' + origin)
                     if recording_type(name) in selected:
-                        copy_group(path,root,target_base,origin)
+                        copy_group(path,root,target_base,origin,siblings,families,ndr)
                     elif path.suffix.lower() in ARCHIVE_SUFFIXES:
                         if depth > self.max_archive_depth:
                             events.append({'path':origin,'status':'archive_depth_limit'})
