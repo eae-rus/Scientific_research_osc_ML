@@ -1,0 +1,136 @@
+{
+  "schema": "legacy_controls_05_v1",
+  "encoding": "ascii",
+  "historical_key": "9ab63d4a95ca59fbbd77729c74f4b737",
+  "components": {
+    "cfg1": "DEMO,REC,1999\n1,1A,0D\n1,I,A,,A,1,0,0,-10,10,1,1,S\n50\n1\n1000,2\n01/01/2000,00:00:00.000000\n01/01/2000,00:00:00.000000\nASCII\n1\n",
+    "cfg2": "DEMO,REC,1999\n1,1A,0D\n1,I,A,,A,2,0,0,-10,10,1,1,S\n50\n1\n1000,2\n01/01/2000,00:00:00.000000\n01/01/2000,00:00:00.000000\nASCII\n1\n",
+    "dat1": "1,0,1\n2,1000,2\n",
+    "dat2": "1,0,1\r\n2,1000,2\r\n"
+  },
+  "deliveries": {
+    "legacy": {
+      "index": {
+        "9ab63d4a95ca59fbbd77729c74f4b737": [
+          "original.cfg",
+          "\\\\fictional.invalid\\demo\\original.cfg"
+        ]
+      },
+      "copies": [
+        {
+          "name": "9ab63d4a95ca59fbbd77729c74f4b737",
+          "address": "legacy/9ab63d4a95ca59fbbd77729c74f4b737",
+          "pair": [
+            "cfg1",
+            "dat1"
+          ],
+          "nominal": {
+            "status": "verified",
+            "amperes": 100
+          },
+          "label": "demo"
+        }
+      ]
+    },
+    "new": {
+      "copies": [
+        {
+          "name": "alias",
+          "address": "new/alias",
+          "pair": [
+            "cfg1",
+            "dat1"
+          ]
+        },
+        {
+          "name": "other",
+          "address": "new/other",
+          "pair": [
+            "cfg2",
+            "dat1"
+          ]
+        }
+      ]
+    },
+    "third": {
+      "copies": [
+        {
+          "name": "9ab63d4a95ca59fbbd77729c74f4b737",
+          "address": "third/9ab63d4a95ca59fbbd77729c74f4b737",
+          "pair": [
+            "cfg1",
+            "dat2"
+          ]
+        },
+        {
+          "name": "4ff358a84954c675a070c2f52fa611eb",
+          "address": "third/4ff358a84954c675a070c2f52fa611eb",
+          "pair": [
+            "cfg1",
+            "dat2"
+          ]
+        }
+      ]
+    }
+  },
+  "expected": {
+    "priority": [
+      "legacy",
+      "new",
+      "third"
+    ],
+    "default": "legacy/9ab63d4a95ca59fbbd77729c74f4b737",
+    "group_path": "\\\\fictional.invalid\\demo\\original.cfg",
+    "keep_nominal_and_label_only_for": [
+      "cfg1",
+      "dat1"
+    ],
+    "automatic_transfer_to_other_versions": false,
+    "open_historical_path": false,
+    "runs": [
+      {
+        "inputs": [
+          "legacy",
+          "new"
+        ],
+        "occurrences": 3,
+        "versions": 2
+      },
+      {
+        "inputs": [
+          "new",
+          "legacy"
+        ],
+        "occurrences": 3,
+        "versions": 2
+      },
+      {
+        "inputs": [
+          "legacy",
+          "new",
+          "new"
+        ],
+        "occurrences": 3,
+        "versions": 2
+      },
+      {
+        "inputs": [
+          "legacy",
+          "new",
+          "third"
+        ],
+        "occurrences": 5,
+        "versions": 3
+      },
+      {
+        "inputs": [
+          "legacy",
+          "new"
+        ],
+        "after_rollback": true,
+        "occurrences": 3,
+        "versions": 2
+      }
+    ]
+  }
+}

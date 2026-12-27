@@ -288,7 +288,29 @@ def main():
         scan.add_argument("--max-depth", type=int, default=2)
         if command == "plan_import":
             scan.add_argument("--old-index", required=True)
+    history = commands.add_parser("trace", help="Compare historical digital packing or analog CFG variants")
+    modes = history.add_mutually_exclusive_group()
+    modes.add_argument("--variants", type=int, default=0, help="Instead compare N multi-CFG examples")
+    modes.add_argument("--chains", action="store_true", help="Trace P0 work/release pairs to all P1 candidates")
+    for name in ("config", "snapshot", "output"):
+        history.add_argument("--" + name, required=True, type=Path)
     args = parser.parse_args()
+    if args.command == "trace":
+        from scripts.trace_preprocessing import trace
+        result = trace(args.config, args.snapshot, args.output, args.variants, chains=args.chains)
+        if args.chains:
+            records = result["reports"]
+            candidates = [c for r in records for c in r["candidates"].values()]
+            print(json.dumps(dict(records=len(records), no_key=sum(not r["candidates"] for r in records),
+                                  compared=sum(c["status"] == "compared" for c in candidates),
+                                  unsupported=sum(c["status"] == "unsupported" for c in candidates))))
+            return 0
+        if args.variants:
+            print(json.dumps(dict(compared=len(result["reports"]))))
+            return 0
+        failures = sum(row["mismatched_bits"] for row in result["reports"])
+        print(json.dumps(dict(occurrences=len(result["reports"]), packing_errors=failures)))
+        return 2 if failures else 0
     if args.command == "baseline":
         print(json.dumps(baseline(read_json(args.config), args.details), sort_keys=True))
         return 0
