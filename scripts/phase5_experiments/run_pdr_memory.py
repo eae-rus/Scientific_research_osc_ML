@@ -432,6 +432,21 @@ def gallery(folder, action, comtrade):
     build_gallery(DATA, folder, records, action == "rtds", comtrade)
 
 
+def _check_resume_config(saved, current):
+    # Порог ранней остановки можно менять без изменения шага обучения.
+    changed = [
+        key for key in sorted(saved.keys() | current.keys())
+        if key != "patience"
+        and (key not in saved or key not in current or saved[key] != current[key])
+    ]
+    if changed:
+        details = ", ".join(
+            f"{key} (было {saved.get(key)!r}, сейчас {current.get(key)!r})"
+            for key in changed
+        )
+        raise ValueError(f"Настройки запуска и контрольной точки различаются: {details}")
+
+
 def run(
     action,
     *,
@@ -541,8 +556,7 @@ def run(
             )
         net.load_state_dict(ck["model"])
         if action == "train":
-            if ck.get("run_config", config) != config:
-                raise ValueError("Настройки запуска и контрольной точки различаются")
+            _check_resume_config(ck.get("run_config", config), config)
             opt.load_state_dict(ck["optimizer"])
             best = ck.get("best_loss", best)
             stale = ck.get("stale", 0)
@@ -742,7 +756,7 @@ def run_manual():
     EXPERIMENT = "stable"  # frozen — этап 3, joint — прежнее совместное обучение
     CHECKPOINT = "latest"  # Только для validation/rtds после обучения.
     ACTION = "train"
-    RESUME = False  # True — продолжить с latest.pt после прерывания.
+    RESUME = True  # True — продолжить с latest.pt после прерывания.
     EPOCHS = 100  # Целевая эпоха с учётом уже пройденных.
     BATCH_SIZE = 32  # Число осциллограмм в пакете.
     LEARNING_RATE = 1e-4
@@ -759,7 +773,7 @@ def run_manual():
     FINE_BATCH_SIZE = 8  # пять временных позиций каждой записи считаются параллельно
     FINE_LEARNING_RATE = 2e-5
     STABILITY_WEIGHT = 0.25  # control автоматически использует ноль
-    PATIENCE = 10  # ранняя остановка, 0 отключает её
+    PATIENCE = 0  # ранняя остановка, 0 отключает её
     parser = argparse.ArgumentParser()
     parser.add_argument("--experiment", default=EXPERIMENT)
     parser.add_argument("--action", default=ACTION)
