@@ -32,7 +32,7 @@ def build(destination, profile="search"):
             b"DEMO,REC,2013\n2,1A,1D\n1,I,A,,A,1,0,0,-10,10,1,1,S\n1,Trip,,,0\n"
             b"50\n1\n1000,2\n01/01/2000,00:00:00.000000\n01/01/2000,00:00:00.001000\nASCII\n1\n0,0\n0,0\n")
         (demo / "demo.dat").write_bytes(b"1,0,1,0\n2,1000,2,1\n")
-        return _package(destination, "comtrade-4", ["numpy==2.1.3", "polars==1.36.1"], [])
+        return _package(destination, "comtrade-5", ["numpy==2.1.3", "polars==1.36.1"], [])
     guide = repo / "notebooks/001_run_search_oscillograms_guide.ipynb"
     book = json.loads(guide.read_text(encoding="utf8"))
     book["cells"] = [cell for cell in book["cells"] if "search-profile" in cell["metadata"].get("tags", [])]

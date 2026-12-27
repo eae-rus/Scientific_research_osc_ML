@@ -83,6 +83,46 @@ def test_stage_private_and_redacted(pair, profile):
         verify_one(path, out, profile)
 
 
+@pytest.mark.parametrize("unit", ["%", "°", "SECRET"])
+def test_redacted_units(pair, unit):
+    src, stage = pair
+    src.write_bytes(src.read_bytes().replace(b",A,2,", f",{unit},2,".encode()))
+    if unit == "SECRET":
+        with pytest.raises(ValueError, match="unapproved unit"):
+            prepare_one(src, "anonymous", stage)
+        return
+    out = prepare_one(src, "anonymous", stage)["output"]
+    assert parse_cfg(out.read_bytes()).lines[2].split(",")[4] == unit
+    assert out.with_suffix(".dat").read_bytes() == src.with_suffix(".dat").read_bytes()
+
+
+def test_clear_padding_preserves_fronts_across_word_boundary(pair):
+    src, stage = pair
+    cfg = src.read_bytes().replace(b"2,1A,1D", b"18,1A,17D").replace(b"ASCII", b"FLOAT32")
+    src.write_bytes(cfg.replace(b"1,SECRET,,SECRET,0", b"\r\n".join(
+        f"{i},SECRET,,SECRET,0".encode() for i in range(1, 18))))
+    raw = b"".join(struct.pack("<IIfHH", i+1, i*1000, -0., i << 14, 0xfffe | (i%2))
+                   for i in range(3))
+    src.with_suffix(".dat").write_bytes(raw)
+    with pytest.raises(ValueError, match="unsafe public"):
+        prepare_one(src, "anonymous", stage)
+    report = prepare_one(src, "anonymous-padding", stage)
+    out = report["output"]
+    assert report["numeric"]["edges"] == [0]*14 + [2, 1, 2]
+    assert report["numeric"]["cleared_rows"] == 3 and report["clock"]["padding_rows"] == 0
+    assert report["output_delay_ns"] == 0 and not report["publish"]
+    assert src.with_suffix(".dat").read_bytes() == raw
+    dat = out.with_suffix(".dat")
+    clean = dat.read_bytes()
+    for index, reason in [(11, "outside final word"), (14, "digital mismatch"), (15, "layout")]:
+        changed = bytearray(clean)
+        changed[index] ^= 128 if index == 11 else 1
+        dat.write_bytes(changed)
+        os.utime(dat, (946684800, 946684800))
+        with pytest.raises(ValueError, match=reason):
+            verify_one(src, out, "anonymous-padding")
+
+
 def test_rate_diagnostics_and_rejected_writes(pair):
     path, stage = pair
     cfg = path.read_bytes()

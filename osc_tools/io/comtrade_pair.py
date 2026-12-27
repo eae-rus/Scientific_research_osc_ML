@@ -189,8 +189,11 @@ def _companions(source):
     return dict(sorted(files.items()))
 
 
+_REDACTED = ("anonymous", "anonymous-padding", "delay-preview")
+
+
 def _planned_cfg(raw, cfg, profile):
-    _require(profile in ("closed", "closed-full", "legacy", "anonymous", "delay-preview"), "unknown profile")
+    _require(profile in ("closed", "closed-full", "legacy", *_REDACTED), "unknown profile")
     if profile in ("closed", "closed-full"):
         return raw
     _require(cfg.revision != "1991" and cfg.sections == 1, "unsupported rewrite")
@@ -211,7 +214,8 @@ def _planned_cfg(raw, cfg, profile):
     for i in range(cfg.analog+cfg.digital):
         values = [v.strip() for v in lines[i+2].split(",")]
         if i < cfg.analog:
-            _require(values[4] in ("V", "kV", "A", "kA", "mA", "В", "кВ", "А", "кА"), "unapproved unit")
+            _require(values[4] in ("V", "kV", "A", "kA", "mA", "В", "кВ", "А", "кА", "%", "°"),
+                     "unapproved unit")
             phase = values[2] if values[2] in ("A", "B", "C", "N", "AB", "BC", "CA") else ""
             values[:4] = [str(i+1), f"A{i+1}", phase, ""]
         else:
@@ -355,14 +359,16 @@ def _plan(source, profile, encoding):
             _check_conversion_ticks(cfg, dat)
         encoding = "utf-8-sig" if raw.startswith(b"\xef\xbb\xbf") else "utf8"
         return cfg, raw if cfg.kind == "FLOAT32" else text.encode(encoding), dat, audit
-    if profile in ("anonymous", "delay-preview"):
+    if profile in _REDACTED:
+        if profile == "anonymous-padding":
+            _require(cfg.kind == "FLOAT32" and audit["padding_rows"], "no FLOAT32 padding to clear")
         if cfg.kind == "ASCII":
             _require(re.fullmatch(rb"[0-9eE+., \t\r\n-]+", dat), "unsafe ASCII DAT")
         if cfg.kind == "FLOAT32":
             values = np.frombuffer(dat, dtype=_float32_layout(cfg))["values"]
             _require(np.isfinite(values).all(), "unsafe FLOAT32 DAT")
         _require(audit["increasing"] and audit["first"] == 0 and audit["max_error_ticks"] <= 1
-                 and not audit["padding_rows"], "unsafe public DAT")
+                 and (profile == "anonymous-padding" or not audit["padding_rows"]), "unsafe public DAT")
     return cfg, _planned_cfg(raw, cfg, profile), dat, audit
 
 
@@ -387,21 +393,29 @@ def verify_one(source, output, profile, *, encoding="utf-8-sig"):
         _require(not p.is_symlink() and p.is_file() and p.read_bytes() == data, "companion mismatch")
         expected_files.add(p)
     _require(set(cfg_path.parent.iterdir()) == expected_files, "unexpected sidecar")
-    if profile in ("anonymous", "delay-preview"):
+    if profile in _REDACTED:
         _require({p.name for p in cfg_path.parent.iterdir()} == {"record.cfg", "record.dat"}, "unsafe basename")
         _require(all(q.stat().st_mtime_ns == 946684800000000000 for q in (cfg_path, dat_path)), "unsafe mtime")
     raw, copied = cfg_path.read_bytes(), dat_path.read_bytes()
     _require(expected == raw, "CFG differs from plan")
-    if profile != "float32-exact" or cfg.kind == "FLOAT32":
+    if profile == "anonymous-padding":
+        # Preserve all bytes preceding the final word, including signed zero.
+        stride = 8 + 4*cfg.analog + 2*((cfg.digital+15)//16)
+        _require(len(dat) == len(copied) and all(
+            dat[i:i+stride-2] == copied[i:i+stride-2] for i in range(0, len(dat), stride)
+        ), "DAT changed outside final word")
+    elif profile != "float32-exact" or cfg.kind == "FLOAT32":
         _require(sha256(dat).digest() == sha256(copied).digest(), "DAT changed")
     parsed = parse_cfg(raw, encoding if profile in ("closed", "closed-full") else "utf-8-sig")
-    _require(parsed.delay_ns == (0 if profile in ("legacy", "anonymous") else cfg.delay_ns),
+    _require(parsed.delay_ns == (0 if profile in ("legacy", "anonymous", "anonymous-padding") else cfg.delay_ns),
              "trigger delay mismatch")
     target_audit = inspect_dat(parsed, copied)
     numeric = None
-    if profile == "float32-exact":
+    if profile in ("float32-exact", "anonymous-padding"):
         numeric = _verify_numeric(cfg, dat, copied)
-        if cfg.kind != "FLOAT32":
+        if profile == "anonymous-padding":
+            numeric["cleared_rows"] = audit["padding_rows"]
+        if cfg.kind != "FLOAT32" or profile == "anonymous-padding":
             audit = dict(audit, padding_rows=0)
     _require(target_audit == audit, "clock or layout changed")
     left, right = _read_pair(cfg, dat), _read_pair(parsed, copied)
@@ -429,6 +443,10 @@ def prepare_one(group, profile, staging, *, encoding="utf-8-sig"):
     cfg, planned, dat, _ = _plan(source, profile, encoding)
     if profile == "float32-exact":
         dat = _float32_dat(cfg, dat)
+    elif profile == "anonymous-padding":
+        rows = np.frombuffer(dat, dtype=_float32_layout(cfg)).copy()
+        rows["words"][:, -1] &= (1 << (cfg.digital % 16)) - 1
+        dat = rows.tobytes()
     root = system_path(staging).resolve(strict=True)
     _require(root.is_dir() and not root.is_relative_to(source.resolve().parent), "unsafe staging root")
     identity = sha256(sha256(planned).digest() + sha256(dat).digest())
@@ -446,7 +464,7 @@ def prepare_one(group, profile, staging, *, encoding="utf-8-sig"):
         candidate.with_suffix(".dat").write_bytes(dat)
         for role, data in companions.items():
             candidate.with_suffix(role).write_bytes(data)
-        if profile in ("anonymous", "delay-preview"):
+        if profile in _REDACTED:
             for q in folder.iterdir():
                 os.utime(q, (946684800, 946684800))
         report = verify_one(source, candidate, profile, encoding=encoding)
