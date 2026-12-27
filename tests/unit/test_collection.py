@@ -121,6 +121,44 @@ def test_missing_source_on_resume(job, tmp_path):
     assert collect(job, resume=state["run_id"])["status"] == "incomplete"
 
 
+def test_conflict_retains_each_original_folder_and_cfg_after_transfer(job, tmp_path):
+    """A flat MD5 table cannot tell which of two configurations came from each folder."""
+    import hashlib
+
+    src = tmp_path / "source"
+    key = hashlib.md5(b"signal").hexdigest()
+    # A renamed duplicate plus a genuinely different interpretation of the same DAT.
+    for folder, name, cfg in (("mirror", key, b"config"), ("second", "one", b"changed")):
+        directory = src / folder
+        directory.mkdir()
+        (directory / (name + ".cfg")).write_bytes(cfg)
+        (directory / (name + ".dat")).write_bytes(b"signal")
+    result = collect(job)
+    assert result["counts"]["copied"] == 2 and result["counts"]["aliases"] == 1
+    dest = tmp_path / "received"
+    shutil.copytree(job["destination"], dest)
+    src.rename(tmp_path / "offline")
+    assert verify(dest) == result
+    assert key not in json.loads((dest / "_hash_table.json").read_bytes())
+    assert json.loads((dest / "conflicts.json").read_bytes()) == [key]
+    originals = json.loads((dest / "_source_paths.json").read_bytes())[key]
+    assert set(originals) == {str(src / "one.cfg"), str(src / "mirror" / (key + ".cfg")),
+                              str(src / "second/one.cfg")}
+    entries = (dest / "journals" / (result["attempt"] + ".jsonl")).read_bytes().splitlines()
+    sources, outputs = {}, {}
+    for line in entries:
+        record = json.loads(line)
+        data = record["data"]
+        if record["state"] in {"copied", "verified", "origin"}:
+            cfg = next(p for p in data["components"] if p["role"] == ".cfg")
+            sources[cfg["path"]] = data["component_id"]
+        elif record["state"] == "outputs":
+            relative = next(p for p in data["paths"] if p.endswith(".cfg"))
+            outputs[data["component_id"]] = (dest / relative).read_bytes()
+    assert {name: outputs[k] for name, k in sources.items()} == {
+        "one.cfg": b"config", f"mirror/{key}.cfg": b"config", "second/one.cfg": b"changed"}
+
+
 def test_raw_dfr_and_long_path(job, tmp_path):
     folder = system_path(tmp_path / "source").joinpath(*(["длинный_путь"] * 22))
     folder.mkdir(parents=True)
