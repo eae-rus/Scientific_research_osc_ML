@@ -292,17 +292,22 @@ def main():
     modes = history.add_mutually_exclusive_group()
     modes.add_argument("--variants", type=int, default=0, help="Instead compare N multi-CFG examples")
     modes.add_argument("--chains", action="store_true", help="Trace P0 work/release pairs to all P1 candidates")
+    modes.add_argument("--labels", action="store_true", help="Audit historical motor start and SPEF annotations")
     for name in ("config", "snapshot", "output"):
         history.add_argument("--" + name, required=True, type=Path)
     args = parser.parse_args()
     if args.command == "trace":
         from scripts.trace_preprocessing import trace
-        result = trace(args.config, args.snapshot, args.output, args.variants, chains=args.chains)
+        result = trace(args.config, args.snapshot, args.output, args.variants, chains=args.chains, labels=args.labels)
+        if args.labels:
+            print(json.dumps(result["summary"]))
+            return 0
         if args.chains:
             records = result["reports"]
             candidates = [c for r in records for c in r["candidates"].values()]
             print(json.dumps(dict(records=len(records), no_key=sum(not r["candidates"] for r in records),
                                   compared=sum(c["status"] == "compared" for c in candidates),
+                                  diagnostic=sum(c["status"] == "diagnostic_zero_rates" for c in candidates),
                                   unsupported=sum(c["status"] == "unsupported" for c in candidates))))
             return 0
         if args.variants:

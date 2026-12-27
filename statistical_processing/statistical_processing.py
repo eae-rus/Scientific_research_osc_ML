@@ -1,11 +1,10 @@
 import os
 import sys
 import datetime
-from tqdm import tqdm
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), os.pardir))
 sys.path.append(ROOT_DIR)
-from preparing_oscillograms.processing_oscillograms import ProcessingOscillograms
+from osc_tools.data_management.processing import frequency_inventory
 
 class StatisticalProces():
     """
@@ -225,38 +224,16 @@ class StatisticalProces():
         Возвращает:
             frequency_statistics_dict dict: Словарь, содержащий частоты, сгруппированные по частоте дискретизации и сети.
         """
-        # TODO: подумать об оптимизации кода, функция близка к "grouping_by_sampling_rate_and_network".
-        # также функция "extract_frequencies" взята из этой библиотеки и появляется лишняя ссылка.
-        process_osc = ProcessingOscillograms()
         frequency_statistics_dict = {}
-        
-        print("Подсчитываем общее количество файлов в исходном каталоге...")
-        total_files = sum([len(files) for r, d, files in os.walk(source_dir)])
-        print(f"Общее количество файлов: {total_files}, начинаем обработку...")
-        with tqdm(total=total_files, desc="Группировка по частоте дискретизации и сети") as pbar:
-            for root, dirs, files in os.walk(source_dir):
-                for file in files:
-                    pbar.update(1)
-                    if file.lower().endswith(".cfg"):
-                        file_path = os.path.join(root, file)
-                        dat_file = file[:-4] + ".dat"
-                        dat_file_path = os.path.join(root, dat_file)
-                        is_exist = os.path.exists(dat_file_path) 
-                        if is_exist:
-                            f_network, f_rate = process_osc.extract_frequencies(file_path=file_path, threshold=threshold, isPrintMessege=isPrintMessege)
-                            if f_network and f_rate:
-                                if f_network not in frequency_statistics_dict:
-                                    frequency_statistics_dict[f_network] = {}
-                                if f_rate not in frequency_statistics_dict[f_network]:
-                                     frequency_statistics_dict[f_network][f_rate] = 0
-                                frequency_statistics_dict[f_network][f_rate] += 1
-                            elif f_network:
-                                if isPrintMessege: print(f"В файле не найдена частота сети: {file_path}")
-                            elif f_rate:
-                                if isPrintMessege: print(f"В файле не найдена частота дискретизации: {file_path}")
-                            else:
-                                if isPrintMessege: print(f"В файле не найдены частоты: {file_path}")
-        
+        for row in frequency_inventory(source_dir, threshold):
+            if row["status"] != "ready":
+                if isPrintMessege:
+                    print(row["status"])
+                continue
+            rates = frequency_statistics_dict.setdefault(row["network"], {})
+            rate = row["rate"]
+            rates[rate] = rates.get(rate, 0) + 1
+
         # сортировка по сети, а затем по количеству
         sorted_dict = sorted(frequency_statistics_dict.items(), key=lambda x: (x[0], -sum(x[1].values()), -max(x[1].values())))
 

@@ -1,4 +1,4 @@
-"""Assemble the closed-transfer search profile from an explicit allowlist."""
+"""Assemble the search or copy-only COMTRADE profile from an explicit allowlist."""
 import argparse
 import hashlib
 import json
@@ -10,13 +10,29 @@ FILES = ("osc_tools/__init__.py", "osc_tools/io/__init__.py", "osc_tools/io/coll
          "osc_tools/io/archive_reader.py", "osc_tools/io/inventory.py", "osc_tools/io/format_detection.py")
 
 
-def build(destination):
+COMTRADE_FILES = tuple(f for f in FILES if f != "osc_tools/io/collection.py") + (
+    "osc_tools/core/__init__.py", "osc_tools/core/comtrade_custom.py",
+    "osc_tools/io/oscillogram.py", "osc_tools/io/comtrade_pair.py")
+
+
+def build(destination, profile="search"):
+    if profile not in ("search", "comtrade"):
+        raise ValueError("unknown profile")
     repo = Path(__file__).resolve().parents[1]
     destination.mkdir(parents=True, exist_ok=False)
-    for name in FILES:
+    for name in (FILES if profile == "search" else COMTRADE_FILES):
         target = destination / name
         target.parent.mkdir(exist_ok=True, parents=True)
         shutil.copyfile(repo / name, target)
+    if profile == "comtrade":
+        shutil.copyfile(repo / "docs/preprocessing/COMTRADE.md", destination / "README.md")
+        demo = destination / "sample"
+        demo.mkdir()
+        (demo / "demo.cfg").write_bytes(
+            b"DEMO,REC,1999\n2,1A,1D\n1,I,A,,A,1,0,0,-10,10,1,1,S\n1,Trip,,,0\n"
+            b"50\n1\n1000,2\n01/01/2000,00:00:00.000000\n01/01/2000,00:00:00.001000\nASCII\n1\n")
+        (demo / "demo.dat").write_bytes(b"1,0,1,0\n2,1000,2,1\n")
+        return _package(destination, "comtrade-1", ["numpy==2.1.3", "polars==1.36.1"], [])
     guide = repo / "notebooks/001_run_search_oscillograms_guide.ipynb"
     book = json.loads(guide.read_text(encoding="utf8"))
     book["cells"] = [cell for cell in book["cells"] if "search-profile" in cell["metadata"].get("tags", [])]
@@ -41,9 +57,13 @@ def build(destination):
         "config.example.json": dict(device="", roots={"source_1": ""}, destination="")
     }.items():
         (destination / name).write_text(json.dumps(config, indent=2), encoding="utf8")
+    return _package(destination, "search-1", [], ["7-Zip for 7z/RAR"])
+
+
+def _package(destination, profile, required, optional):
     files = {p.relative_to(destination).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
              for p in sorted(destination.rglob("*")) if p.is_file()}
-    manifest = dict(profile="search-1", python="3.13", required=[], optional=["7-Zip for 7z/RAR"],
+    manifest = dict(profile=profile, python="3.13", required=required, optional=optional,
                     files=files)
     (destination / "package.json").write_text(json.dumps(manifest, indent=2), encoding="utf8")
     archive = destination.with_suffix(".zip")
@@ -56,4 +76,6 @@ def build(destination):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
-    print(build(parser.parse_args().destination))
+    parser.add_argument("--profile", choices=("search", "comtrade"), default="search")
+    args = parser.parse_args()
+    print(build(args.destination, args.profile))

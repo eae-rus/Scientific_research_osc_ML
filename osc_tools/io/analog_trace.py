@@ -17,7 +17,7 @@ def _stamp(text):
     raise ValueError("unsupported clock notation")
 
 
-def analog_view(cfg, dat):
+def analog_view(cfg, dat, *, inspect_zero_rates=False):
     for encoding in ("utf-8-sig", "cp1251", "cp866"):
         try:
             lines = cfg.decode(encoding).splitlines()
@@ -27,7 +27,9 @@ def analog_view(cfg, dat):
     total, analog, digital = lines[1].split(",")
     a, d = int(analog.strip()[:-1]), int(digital.strip()[:-1])
     offset = 2 + a + d
-    if a + d != int(total) or a <= 0 or d < 0 or int(lines[offset + 1]) != 1:
+    sections = int(lines[offset + 1])
+    if a + d != int(total) or a <= 0 or d < 0 or sections != 1 and not (
+            inspect_zero_rates and sections == 0):
         raise ValueError("unsupported layout")
     channels = [line.split(",") for line in lines[2:2+a]]
     if any(len(row) not in (10, 13) for row in channels):
@@ -35,6 +37,9 @@ def analog_view(cfg, dat):
     rate, count = lines[offset + 2].split(",")
     fmt = lines[offset + 5].strip()
     multiplier = float(lines[offset + 6]) if len(lines) > offset + 6 else 1
+    if sections == 0 and (fmt != "BINARY" or multiplier != 1 or not rate.strip().isdigit()
+                          or int(rate) <= 0 or int(count) < 2):
+        raise ValueError("unsupported zero-rate profile")
     if fmt == "ASCII":
         # Read only sample index, time and analog columns.
         data = np.loadtxt(BytesIO(dat), delimiter=",", usecols=range(a+2), ndmin=2, comments=None)
@@ -47,11 +52,35 @@ def analog_view(cfg, dat):
         clock, values = data["clock"], data["analog"]
     if len(values) != int(count):
         raise ValueError("unexpected sample count")
+    if sections == 0 and (not np.array_equal(clock[:, 0], np.arange(1, len(clock)+1))
+                          or clock[0, 1] != 0 or np.any(clock[1:, 1] <= clock[:-1, 1])):
+        raise ValueError("inconsistent zero-rate DAT")
     slopes, offsets = np.array([[float(r[5]), float(r[6])] for r in channels]).T
     scaled = values.astype(np.float64) * slopes + offsets
     fields = [[v.strip() for v in row] for row in channels]
-    header = (fmt, float(rate), multiplier, _stamp(lines[offset+3]), _stamp(lines[offset+4]))
+    header = (fmt, float(rate), multiplier, sections, _stamp(lines[offset+3]), _stamp(lines[offset+4]))
     return encoding, fields, header, clock, scaled
+
+
+def _clock_evidence(header, clock, other, ticks):
+    """Count mismatches against explicit timing hypotheses, without replacing DAT time."""
+    if (header[1:3] != other[1:3] or header[2] != 1 or not header[1].is_integer()
+            or header[1] <= 0 or not len(clock) or clock.shape != ticks.shape
+            or not np.array_equal(clock[:, 0], ticks[:, 0])):
+        return None
+    rate = int(header[1])
+    i = np.arange(len(clock), dtype=np.int64)
+    step, remainder = divmod(1_000_000, rate)
+    models = {"integer_floor": i * 1_000_000 // rate,
+              "seconds_floor": np.floor(i / rate * 1_000_000),
+              "nearest": np.rint(i * 1_000_000 / rate)}
+    if not remainder:
+        models["float32_accumulation"] = np.cumsum(
+            np.full(len(i), step, dtype=np.float32) * (i != 0), dtype=np.float32)
+    delta = ticks[:, 1].astype(np.float64) - clock[:, 1]
+    return dict(min_delta_ticks=float(delta.min()), max_delta_ticks=float(delta.max()),
+                mismatches={name: [int(np.count_nonzero(t[:, 1] != model)) for t in (clock, ticks)]
+                            for name, model in models.items()})
 
 
 def trace_analog_channels(source, release):
@@ -70,6 +99,8 @@ def trace_analog_channels(source, release):
         matches.append(hits)
     same_length = len(clock) == len(ticks)
     return dict(encoding=enc, format=header[0], channels=len(fields), samples=len(clock),
+                declared_sections=header[3], rate_field=header[1],
+                clock_evidence=_clock_evidence(header, clock, other, ticks),
                 same_rate_and_multiplier=header[1:3] == other[1:3],
                 same_numbers=np.array_equal(clock[:, 0], ticks[:, 0]),
                 changed_ticks=int(np.count_nonzero(clock[:, 1] != ticks[:, 1])) if same_length else None,

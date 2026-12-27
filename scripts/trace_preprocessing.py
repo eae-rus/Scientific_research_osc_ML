@@ -209,11 +209,13 @@ def _chains(base, pilot, cfg, waves, a, b, out):
         dat_sha = sums[wave, parts[".dat"]]
         if sha not in versions:
             try:
-                source = analog_view(data[".cfg"], data[".dat"])
+                source = analog_view(data[".cfg"], data[".dat"], inspect_zero_rates=True)
             except (ValueError, IndexError, KeyError) as exc:
                 evidence = dict(status="unsupported", error=type(exc).__name__)
             else:
-                evidence = dict(status="compared", **trace_analog_channels(source, targets[key]["release13"]))
+                comparison = trace_analog_channels(source, targets[key]["release13"])
+                status = "diagnostic_zero_rates" if comparison["declared_sections"] == 0 else "compared"
+                evidence = dict(status=status, **comparison)
             versions[sha] = dict(origins=[], dat_sha256=dat_sha, **evidence)
         _require(versions[sha]["dat_sha256"] == dat_sha, "different DAT under one key")
         versions[sha]["origins"].append(dict(wave=wave, paths=parts))
@@ -222,14 +224,160 @@ def _chains(base, pilot, cfg, waves, a, b, out):
         _require(len(record["candidates"]) == int(row["cfg_versions"]), "missing CFG variant")
         record["brs_hint"] = bool(int(row["bresler_hint_A"]))
         record["status"] = "candidates_only" if key in found else "no_local_dat_key"
-    result = dict(schema="pilot_chains_v1", reports=list(records.values()),
+    result = dict(schema="pilot_chains_v2", reports=list(records.values()),
                   join_columns=pilot["private"]["join_columns"], inputs=pilot["tables"])
     out.mkdir(parents=True, exist_ok=False)
     (out / "chains.json").write_text(json.dumps(result, sort_keys=True, indent=2), encoding="utf8")
     return result
 
 
-def trace(config, snapshot, output, variants=0, *, chains=False):
+def _confirmed_evidence(original, marked, rows_by_name):
+    """Compare a marked derivative against its own SPEF copy, preserving channel order."""
+    import numpy as np
+    from osc_tools.io.analog_trace import analog_view
+    from osc_tools.io.discrete_trace import marker_runs
+
+    left, right = (analog_view(*pair) for pair in (original, marked))
+    n = len(left[1])
+    data = decode(*marked, right[0])
+    markers, keep = [], []
+    for i, name in enumerate(data.names):
+        if name.strip().startswith("MLsignal_"):
+            markers.append(dict(position=i+1, name=name.strip(), runs=marker_runs(data, i+1)))
+        else:
+            keep.append(i)
+    buses = {row[0].strip() for row in rows_by_name if row[2] == "+"}
+    active = {m["name"].split("_")[1] for m in markers if m["runs"]}
+    if int(original[0].splitlines()[1].split(b",")[2].strip()[:-1]):
+        src = decode(*original, left[0])
+        same_inputs = ([data.names[i].strip() for i in keep] == [s.strip() for s in src.names]
+                       and np.array_equal(src.bits[:, :len(src.names)], data.bits[:, keep]))
+    else:
+        same_inputs = not keep
+    return dict(markers=markers, active=bool(active), bus_hit=bool(buses & active),
+                same_inputs=same_inputs, analog_delta=len(right[1])-n,
+                same_original_fields=left[1] == right[1][:n],
+                same_original_values=np.array_equal(left[4], right[4][:, :n], equal_nan=True),
+                same_clock=left[2][1:] == right[2][1:] and np.array_equal(left[3], right[3]),
+                transfer=False)
+
+
+def _labels(pilot, cfg, a, b, out):
+    import re
+    import numpy as np
+    import openpyxl
+    from collections import Counter, defaultdict
+    from osc_tools.io.analog_trace import analog_view
+    from osc_tools.io.discrete_trace import marker_runs
+    from scripts.preprocessing import files, pairs
+
+    roots = cfg["labels"]
+    em = Path(roots["starts"]).parent / "Dataset EM v2.2.xlsx"
+    oz = Path(roots["spef"]).parent / "overvoltage_report_T1_with_com_v1.8.csv"
+    sources = [digest(em), digest(oz)]
+    starts, spef = defaultdict(list), defaultdict(list)
+    book = openpyxl.load_workbook(em, read_only=True, data_only=True)
+    try:
+        data = book.worksheets[0].values
+        _require(next(data)[:4] == ("filename", "factor", "channel", "Проверка"), "unexpected EM schema")
+        for row in data:
+            if row[0]:
+                key = ntpath.splitext(ntpath.basename(str(row[0])))[0].lower()
+                starts[key].append(row[1:4])
+    finally:
+        book.close()
+    with oz.open(encoding="utf-8-sig", newline="") as stream:
+        for row in csv.DictReader(stream, delimiter=";", strict=True):
+            spef[row["filename"].lower()].append([row["bus"], row["group"], row["Проверка"]])
+    controls = {Path(paths[0]).stem: case for case, paths in pilot["private"]["pilot"].items()
+                if case.startswith(("in_A_", "outside_A_"))}
+    reports = []
+    summary = Counter()
+    confirmed, orphan = pairs(files(roots["confirmed"]))
+    _require(not orphan and set(confirmed) == set(pilot["private"]["sets"]["label_confirmed"]),
+             "confirmed inventory changed")
+    for tag, table in (("starts", starts), ("spef", spef)):
+        groups, orphans = pairs(files(roots[tag]))
+        _require(not orphans and set(groups) == set(pilot["private"]["sets"]["label_"+tag])
+                 and sum(map(len, groups.values())) == pilot["labels"][tag]["pairs"],
+                 "label inventory changed")
+        if tag == "spef":
+            _require(confirmed.keys() <= groups.keys(), "confirmed key missing from SPEF")
+        summary[tag+"_table_only"] = len(table.keys() - groups.keys())
+        for key, copies in sorted(groups.items()):
+            _require(a.get(key) == b.get(key), "conflicting historical rows")
+            for pair in copies:
+                item = dict(tag=tag, key=key, rows=table.get(key, []), in_A=key in a,
+                            confirmed_key=key in pilot["private"]["sets"]["label_confirmed"],
+                            case=controls.get(key), transfer=False)
+                reports.append(item)
+                summary[tag] += 1
+                if len(item["rows"]) != 1:
+                    summary[tag+"_unresolved"] += 1
+                raw = [q.read_bytes() for q in pair]
+                item["hashes"] = [hashlib.sha256(x).hexdigest() for x in raw]
+                if tag == "spef":
+                    if item["confirmed_key"]:
+                        item["confirmed_hashes"] = []
+                        item["derivatives"] = []
+                        for copy in confirmed[key]:
+                            marked = [q.read_bytes() for q in copy]
+                            item["confirmed_hashes"].append([hashlib.sha256(x).hexdigest() for x in marked])
+                            evidence = _confirmed_evidence(raw, marked, item["rows"])
+                            item["derivatives"].append(evidence)
+                            if not evidence["active"]:
+                                summary["confirmed_without_active"] += 1
+                            elif not evidence["bus_hit"]:
+                                summary["confirmed_other_bus"] += 1
+                        if item["confirmed_hashes"] != [item["hashes"]]:
+                            summary["confirmed_different"] += 1
+                    if any(row[2] == "+" for row in item["rows"]) != item["confirmed_key"]:
+                        summary["verification_mismatch"] += 1
+                    if key not in controls:
+                        continue
+                view = analog_view(*raw)
+                if tag == "starts":
+                    rec = decode(*raw, view[0])
+                    markers = {}
+                    for i, name in enumerate(rec.names, 1):
+                        if name.strip().startswith("MLsignal_"):
+                            markers[i] = dict(name=name.strip(), runs=marker_runs(rec, i))
+                    item["markers"] = markers
+                    item["channel_counts"] = [sum(f[1] == str(row[1]).strip() for f in view[1])
+                                              for row in item["rows"]]
+                    buses = [re.search(r"\bBus-(\d+)\b", str(row[1])) for row in item["rows"]]
+                    item["bus_matches"] = bool(len(buses) == len(markers) == 1 and buses[0] and
+                        next(iter(markers.values()))["name"] == f"MLsignal_{buses[0][1]}_1_1_1")
+                    if not item["bus_matches"] or item["channel_counts"] != [1]:
+                        summary["channel_review"] += 1
+                    if not any(m["runs"] for m in markers.values()):
+                        summary["no_active_marker"] += 1
+                if key not in controls:
+                    continue
+                case = controls[key]
+                paths = pilot["private"]["pilot"][case][:2]
+                _require(all(Path(name).stem == key for name in paths), "unpaired control")
+                ready = [_inside(cfg["roots"]["release13"], name).read_bytes() for name in paths]
+                _require([hashlib.sha256(x).hexdigest() for x in ready] == pilot["pilot"][case][:2],
+                         "release changed")
+                ref = analog_view(*ready)
+                item.update(identical=raw == ready, same_clock=np.array_equal(view[3], ref[3])
+                            and view[2][1:] == ref[2][1:], same_fields=view[1] == ref[1],
+                            same_values=np.array_equal(view[4], ref[4], equal_nan=True))
+                if tag == "starts":
+                    other = decode(*ready, ref[0])
+                    keep = [i for i in range(len(rec.names)) if i+1 not in markers]
+                    item["same_remaining_inputs"] = (
+                        [rec.names[i].strip() for i in keep] == [n.strip() for n in other.names]
+                        and np.array_equal(rec.bits[:, keep], other.bits[:, :len(other.names)]))
+    _require(sources == [digest(em), digest(oz)], "label tables changed")
+    result = dict(schema="label_evidence_v1", summary=summary, sources=sources, reports=reports)
+    out.mkdir(parents=True, exist_ok=False)
+    (out / "labels.json").write_text(json.dumps(result, sort_keys=True, indent=2), encoding="utf8")
+    return result
+
+
+def trace(config, snapshot, output, variants=0, *, chains=False, labels=False):
     base = snapshot.resolve(strict=True).parent
     spec = read_json(snapshot)
     for name in ("p0.json", "occurrences03.jsonl", "scan03.jsonl", "legacy_candidates_05.csv"):
@@ -245,6 +393,8 @@ def trace(config, snapshot, output, variants=0, *, chains=False):
     for table in ("A", "B"):
         _require(digest(cfg["tables"][table]) == pilot["tables"][table], "changed legacy table")
     a, b = (index(cfg["tables"][table]) for table in ("A", "B"))
+    if labels:
+        return _labels(pilot, cfg, a, b, out)
     if variants or chains:
         tags = ("norm", "objects", "recorders") + (("renames", "D") if chains else ())
         for tag in tags:

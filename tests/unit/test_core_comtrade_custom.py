@@ -31,6 +31,31 @@ from osc_tools.core.comtrade_custom import (
     TYPE_ASCII
 )
 
+@pytest.mark.parametrize("reader_type,fmt", [(AsciiDatReader, "ASCII"), (BinaryDatReader, "BINARY")])
+def test_multirate_time_accumulates_previous_intervals(reader_type, fmt):
+    import struct
+
+    cfg = Cfg()
+    cfg.read("DEMO,R,1999\n1,1A,0D\n1,I,A,,A,1,0,0,-10,10,1,1,S\n"
+             "50\n3\n1000,10\n2000,12\n500,14\n01/01/2000,00:00:00.000000\n"
+             f"01/01/2000,00:00:00.001000\n{fmt}\n1\n")
+    reader = reader_type()
+    reader._cfg = cfg
+    reader._total_samples = 14
+    reader._preallocate()
+    samples = range(1, 15)
+    reader.parse("\n".join(f"{n},0,{n}" for n in samples) if fmt == "ASCII" else
+                 b"".join(struct.pack("<IIh", n, 0, n) for n in samples))
+    expected_ms = [*range(10), 9.5, 10, 12, 14]
+    np.testing.assert_allclose(np.asarray(reader.time) * 1000, expected_ms, atol=1e-6)
+    assert np.all(np.diff(reader.time) > 0)
+    with pytest.raises(ValueError):
+        reader._get_time(15, 0, 1e-6, 1)
+    cfg.sample_rates[1][0] = 0
+    with pytest.raises(ValueError):
+        reader._get_time(11, 0, 1e-6, 1)
+
+
 class TestComtradeHelpers:
     """Тесты для вспомогательных функций comtrade_custom."""
 

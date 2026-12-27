@@ -6,6 +6,26 @@ import pytest
 from osc_tools.io.analog_trace import analog_view, compare_analog, trace_analog_channels
 
 
+def test_zero_sections_is_diagnostic_only_and_preserves_recorded_clock():
+    cfg = (b"DEMO,REC,1999\n1,1A,0D\n1,I,A,,A,1,0,0,-10,10,1,1,S\n"
+           b"50\n00\n00600,000002\n01/01/2000,00:00:00.000000\n"
+           b"01/01/2000,00:00:00.001000\nBINARY\n1\n")
+    dat = struct.pack("<IIhIIh", 1, 0, 1, 2, 1664, 2)
+    with pytest.raises(ValueError):
+        analog_view(cfg, dat)
+    for invalid in (dat[:10], dat + dat, dat[:10] + dat[:10], dat[:14] + bytes(4) + dat[-2:]):
+        with pytest.raises(ValueError):
+            analog_view(cfg, invalid, inspect_zero_rates=True)
+    source = analog_view(cfg, dat, inspect_zero_rates=True)
+    release = analog_view(cfg.replace(b"\n00\n", b"\n1\n"),
+                          struct.pack("<IIhIIh", 1, 0, 1, 2, 1666, 2))
+    result = trace_analog_channels(source, release)
+    assert result["declared_sections"] == 0 and not result["transfer"]
+    assert result["clock_evidence"]["mismatches"]["integer_floor"] == [1, 0]
+    assert result["clock_evidence"]["max_delta_ticks"] == 2
+    assert source[3][1, 1] == 1664
+
+
 def test_chain_retains_equal_sequences_and_clock_disagreement():
     cfg = (b"DEMO,REC,1999\n3,2A,1D\n1,I,A,,A,2,0,0,-10,10,1,1,S\n"
            b"2,J,B,,A,1,0,0,-10,10,1,1,S\n1,aux,,,0\n50\n1\n1000,2\n"

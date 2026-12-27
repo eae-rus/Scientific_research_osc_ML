@@ -4,7 +4,37 @@ import struct
 import numpy as np
 import pytest
 
-from osc_tools.io.discrete_trace import analyze, decode, projections
+from osc_tools.io.discrete_trace import Record, analyze, decode, marker_runs, projections
+
+
+def test_confirmed_copy_extra_analog_and_wrong_bus():
+    from scripts.trace_preprocessing import _confirmed_evidence
+
+    header = b"demo,rec,1999\n"
+    analog = b"1,I,A,,A,1,0,0,-10,10,1,1,S\n"
+    tail = b"50\n1\n1000,2\n01/01/2000,00:00:00.000000\n01/01/2000,00:00:00.001000\nASCII\n1\n"
+    src = (header + b"1,1A,0D\n" + analog + tail, b"1,0,3\n2,1000,4\n")
+    marked = (header + b"3,2A,1D\n" + analog + b"2,J,B,,A,1,0,0,-10,10,1,1,S\n"
+              b"1,MLsignal_2_2_1,,,0\n" + tail, b"1,0,3,5,0\n2,1000,4,6,1\n")
+    result = _confirmed_evidence(src, marked, [["1", "bus", "+"]])
+    assert result["analog_delta"] == 1 and result["same_original_values"]
+    assert result["same_clock"] and result["same_inputs"] and result["active"]
+    assert not result["bus_hit"] and not result["transfer"]
+
+
+def test_marker_boundaries_do_not_invent_intervals():
+    record = Record(["marker"], np.arange(1, 6), np.array([0, 833, 1666, 2500, 3333]),
+                    np.array([[1], [0], [1], [1], [1]]), 1200, "utf8", "ASCII")
+    first, last = marker_runs(record, 1)
+    assert first["open_left"] and first["next_tick"] == 833
+    assert last["first"] == 3 and last["last"] == 5 and last["next_tick"] is None
+    record.bits[:] = 0
+    assert marker_runs(record, 1) == []
+    with pytest.raises(ValueError):
+        marker_runs(record, 2)
+    record.samples[-1] += 1
+    with pytest.raises(ValueError):
+        marker_runs(record, 1)
 
 
 def test_two_packings_with_repeated_names_and_simultaneous_edges():

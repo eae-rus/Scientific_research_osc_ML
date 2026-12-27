@@ -1281,19 +1281,28 @@ class DatReader:
             time_base: Базовое время из CFG.
             time_multiplier: Множитель времени из CFG.
         """
-        # TODO: добавить опцию для принудительного использования временной метки из dat-файла, когда она доступна.
-        ts = 0
-        sample_rate = self._get_samp(n)
-        if not self._cfg.timestamp_critical or ts_value == TIMESTAMP_MISSING:
-            # если временная метка отсутствует, использовать расчетную.
-            if sample_rate != 0.0:
-                return (n - 1) / sample_rate
-            else:
-                raise Exception("Отсутствует временная метка и не указана частота дискретизации"
-                                "provided.")
-        else:
-            # Использовать предоставленную временную метку, если она не отсутствует
+        if self._cfg.timestamp_critical and ts_value != TIMESTAMP_MISSING:
             return ts_value * time_base * time_multiplier
+        rates = self._cfg.sample_rates
+        if len(rates) > 1:
+            # Первая точка имеет время 0. Интервал до первой точки нового
+            # участка уже относится к новой частоте (APS.Comtrade SampleRateClock).
+            if n < 1:
+                raise ValueError("Invalid multi-rate sample number")
+            elapsed = 0.0
+            previous = 0
+            for rate, end in rates:
+                if not math.isfinite(rate) or rate <= 0 or end <= previous:
+                    raise ValueError("Invalid multi-rate interval")
+                elapsed += (min(n, end) - max(1, previous)) / rate
+                if n <= end:
+                    return elapsed
+                previous = end
+            raise ValueError("Sample outside multi-rate table")
+        sample_rate = self._get_samp(n)
+        if sample_rate == 0.0:
+            raise ValueError("Отсутствует временная метка и не указана частота дискретизации")
+        return (n - 1) / sample_rate
 
     def parse(self, contents):
         """Виртуальный метод, разбирает содержимое DAT-файла."""
@@ -1450,14 +1459,14 @@ class BinaryDatReader(DatReader):
             contents = contents.read()
 
         for irow, values in enumerate(row_reader.iter_unpack(contents)):
+            if irow >= self.total_samples:
+                break
             # Номер выборки
             n = values[0]
             # Временная метка
             ts_val = values[1]
             ts = self._get_time(n, ts_val, time_base, time_mult)
 
-            if irow >= self.total_samples:
-                break
             self.time[irow] = ts
 
             # Извлечение значений аналоговых каналов.

@@ -62,6 +62,21 @@ def decode(cfg: bytes, dat: bytes, encoding: str) -> Record:
                   bits, rate, encoding, kind)
 
 
+def marker_runs(record, position):
+    """Observed active samples, inclusive. Never extrapolate a missing falling edge."""
+    if not 1 <= position <= len(record.names):
+        raise ValueError("marker outside declared channels")
+    if (not np.all(np.diff(record.samples) == 1) or not np.all(np.diff(record.ticks) > 0)):
+        raise ValueError("discontinuous marker grid")
+    active = record.bits[:, position-1].astype(np.int8)
+    edges = np.diff(active, prepend=0, append=0)
+    return [dict(first=int(record.samples[start]), last=int(record.samples[end-1]),
+                 start_tick=int(record.ticks[start]), last_tick=int(record.ticks[end-1]),
+                 next_tick=int(record.ticks[end]) if end < len(active) else None,
+                 open_left=bool(start == 0))
+            for start, end in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1))]
+
+
 def projections(names, codes):
     """Two historical hypotheses in CFG order. Preserve repeated names and constants."""
     accepted = {value.strip() for value in codes.values()} - {"", "?", "-"}
