@@ -51,8 +51,8 @@ def test_missing_backend_is_actionable(tmp_path):
 
 def test_protocol_precision_and_corruption(tmp_path):
     metadata = dict(protocol=1, format='blackbox', total_samples=3,
-                    analog_channels=[dict(name='IA', a=2, b=3, pors='P')],
-                    status_channels=[dict(name='Trip')], frequency=50,
+                    analog_channels=[dict(name='IA', n=1, ph='A', ccbm='L', uu='A', a=2, b=3, pors='P')],
+                    status_channels=[dict(name='Trip', n=1, ph='', ccbm='', y=1)], frequency=50,
                     station_name='ПС', rec_dev_id='1', sample_rates=[[1000, 3]],
                     start_timestamp='2026-10-02T12:00:00', trigger_timestamp='2026-10-02T12:00:00.001')
     (tmp_path / 'metadata.json').write_text(json.dumps(metadata), encoding='utf-8')
@@ -67,6 +67,9 @@ def test_protocol_precision_and_corruption(tmp_path):
     np.testing.assert_array_equal(record.status[0], [0, 1, 1])
     assert record.to_dataframe().shape == (3, 3)
     assert record.cfg.analog_channels[0].pors == 'P'
+    ch = record.cfg.analog_channels[0]
+    assert (ch.index, ch.phase, ch.circuit, ch.unit, ch.multiplier, ch.offset, ch.ps) == (1, 'A', 'L', 'A', 2, 3, 'P')
+    assert record.cfg.status_channels[0].index == record.cfg.status_channels[0].y == 1
     binary.write_bytes(payload[:-1])
     with pytest.raises(OscillogramReadError, match='length'):
         _read_bridge_output(tmp_path, Path('sample.bb'), False)

@@ -109,10 +109,12 @@ namespace OscFormats.Native
       return data;
     }
 
-    private static List<byte[]> ReadParts(string path)
+    private static List<byte[]> ReadParts(string path, out string[] sourceParts)
     {
       byte[] initial = ReadPart(path);
       var parts = new List<byte[]> { initial };
+      var names = new string[4];
+      names[initial[61]] = Path.GetFileName(path);
       string stem = Path.GetFileNameWithoutExtension(path);
       Match match = Regex.Match(stem, @"^DR\d+F([0-3])$", RegexOptions.IgnoreCase);
       Require(match.Success && int.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture) == initial[61]);
@@ -126,12 +128,14 @@ namespace OscFormats.Native
           next.Skip(46).Take(3).SequenceEqual(initial.Skip(46).Take(3)) &&
           next.Skip(54).Take(7).SequenceEqual(initial.Skip(54).Take(7)));
         parts.Add(next);
+        names[part] = Path.GetFileName(sibling);
       }
       parts = parts.OrderBy(p => p[61]).ToList();
       for (int i = 1; i < parts.Count; i++)
       {
         Require(parts[i][61] == parts[i - 1][61] + 1 && parts[i - 1].Length == 64 + 2328 * 28);
       }
+      sourceParts = parts.Select(p => names[p[61]]).ToArray();
       return parts;
     }
 
@@ -144,10 +148,11 @@ namespace OscFormats.Native
 
 
 
-    public static OscillogramData Read(string path, string configPath = null)
+    public static OscillogramData Read(string path, out string[] sourceParts, out int expectedSamples, string configPath = null)
     {
-      List<byte[]> parts = ReadParts(path);
+      List<byte[]> parts = ReadParts(path, out sourceParts);
       byte[] data = parts[0];
+      expectedSamples = BitConverter.ToUInt16(data, 59) * 6;
       string extension = Path.GetExtension(path);
       configPath = configPath ?? Directory.EnumerateFiles(Path.GetDirectoryName(Path.GetFullPath(path)))
         .SingleOrDefault(p => string.Equals(Path.GetFileName(p), "WConfig" + extension, StringComparison.OrdinalIgnoreCase));

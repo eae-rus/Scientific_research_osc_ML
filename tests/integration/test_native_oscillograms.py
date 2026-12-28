@@ -7,13 +7,19 @@
 import os
 import csv
 import io
+import hashlib
+import json
+import struct
+import shutil
+from datetime import datetime
 from pathlib import Path
 import zipfile
 
 import numpy as np
 import pytest
 
-from osc_tools.io.oscillogram import iter_oscillograms, load_oscillogram, OscillogramReadError
+from osc_tools.io.inventory import system_path
+from osc_tools.io.oscillogram import iter_ekra_records, iter_oscillograms, load_oscillogram, OscillogramReadError
 
 
 def vendor_reference(folder, kind):
@@ -36,6 +42,11 @@ def vendor_reference(folder, kind):
     digital = rows[2 + na:2 + na + nd]
     # WinBres записывает запятую без кавычек внутри имени одного дискретного канала BRS.
     if kind == 'bresler':
+        if folder.name == 'bresler-88c203fefe':
+            # В этом эталоне WinBres граница фазы и цепи неоднозначна.
+            # Имя остаётся во втором поле, шкала задаётся девятью последними.
+            assert all(len(r) in (13, 14) for r in analog)
+            analog = [r if len(r) == 13 else [*r[:2], None, None, *r[-9:]] for r in analog]
         digital = [r if len(r) == 5 else [r[0], ','.join(r[1:-3]), *r[-3:]] for r in digital]
     offset = 2 + na + nd
     assert rows[offset + 1] == ['1']
@@ -72,7 +83,7 @@ def corpus():
 
 @pytest.mark.parametrize('case', [
     'parma-17204f0f27', 'ekra-dfr-226626dd23', 'bresler-a504a36c6a',
-    'ekra-ndr-065c8f74bb', 'res3-451ad72380', 'blackbox-bd42857269',
+    'ekra-ndr-065c8f74bb', 'res3-451ad72380', 'blackbox-bd42857269', 'bresler-88c203fefe',
 ])
 def test_frozen_vendor_samples(corpus, case):
     folder = corpus / case
@@ -90,6 +101,9 @@ def test_frozen_vendor_samples(corpus, case):
         # Сохранённые экспорты BRS/DFR могут менять шкалу.
         # Эталонный экспорт дополнительно квантует отсчёты АЦП.
         factor = 1.0
+        if native.format in ('bresler', 'ekra-dfr', 'ekra-ndr'):
+            units = {'В': 'V', 'А': 'A'}
+            assert units.get(meta.unit, meta.unit) == units.get(ref[4], ref[4])
         ps = ref[12] if len(ref) == 13 else 'S'
         if meta.pors != ps:
             factor = meta.primary / meta.secondary if meta.pors == 'S' else meta.secondary / meta.primary
@@ -105,13 +119,193 @@ def test_frozen_vendor_samples(corpus, case):
                                    rtol=3e-6, atol=abs(float(ref[5])) * 1.1 + 1e-6)
 
 
-def test_dfr_any_part_is_same_record(corpus):
-    parts = list(iter_oscillograms(corpus / 'ekra-dfr-226626dd23' / 'Input'))
+@pytest.mark.parametrize('case,count', [
+    ('ekra-dfr-226626dd23', 2), ('ekra-dfr-294cd77cd6', 9), ('ekra-dfr-9566150fe5', 3),
+])
+def test_dfr_any_part_is_same_record(corpus, case, count, tmp_path):
+    parts = list(iter_oscillograms(corpus / case / 'Input'))
+    assert len(parts) == count
+    first = load_oscillogram(parts[0])
+    other, = iter_oscillograms(corpus / 'ekra-dfr-4ef5d4399e' / 'Input')
+    shutil.copyfile(other, tmp_path / 'unrelated.dfr')
+    copies = [shutil.copyfile(part, tmp_path / f'part-{count-i}.DFR') for i, part in enumerate(parts)]
+    batch = list(iter_ekra_records([*reversed(copies), tmp_path / 'unrelated.dfr', *copies]))
+    assert len(batch) == 2
+    assert set(batch[0].source_parts) == set(copies)
+    assert batch[1].source_parts == (tmp_path / 'unrelated.dfr',)
+    for copy in copies:
+        rec = load_oscillogram(copy)
+        assert rec.source_parts == batch[0].source_parts
+        assert rec.cfg == first.cfg
+        np.testing.assert_array_equal(first.time, rec.time)
+        np.testing.assert_array_equal(first.analog, rec.analog)
+        np.testing.assert_array_equal(first.status, rec.status)
+
+
+@pytest.mark.parametrize('case', ['ekra-ndr-33fe7f5e57', 'ekra-ndr-de3de4fc08'])
+def test_ndr_any_fragment_requires_matching_config(corpus, case, tmp_path):
+    folder = corpus / case / 'Input'
+    parts = list(iter_oscillograms(folder))
     assert len(parts) == 2
-    first, second = map(load_oscillogram, parts)
-    np.testing.assert_array_equal(first.time, second.time)
-    np.testing.assert_array_equal(first.analog, second.analog)
-    np.testing.assert_array_equal(first.status, second.status)
+    first = load_oscillogram(parts[0])
+    config, = [p for p in folder.iterdir() if p.stem.lower() == 'wconfig']
+    copies = [shutil.copyfile(part, tmp_path / part.name) for part in parts]
+    (tmp_path / 'WConfig.017').write_bytes(b'wrong terminal')
+    with pytest.raises(FileNotFoundError):
+        load_oscillogram(copies[0])
+    shutil.copyfile(config, tmp_path / config.name)
+    assembled, = iter_ekra_records([*reversed(copies), *copies])
+    assert assembled.source_parts == tuple(sorted(copies))
+    assert assembled.wconfig == tmp_path / config.name
+    assert assembled.total_samples == assembled.expected_samples
+    for copy in copies:
+        rec = load_oscillogram(copy)
+        assert rec.cfg == first.cfg
+        np.testing.assert_array_equal(first.time, rec.time)
+        np.testing.assert_array_equal(first.analog, rec.analog)
+        np.testing.assert_array_equal(first.status, rec.status)
+    copies[-1].unlink()
+    with pytest.raises(OscillogramReadError, match='Incomplete NDR'):
+        list(iter_ekra_records(copies[:1]))
+
+
+@pytest.mark.parametrize('case,available,declared', [
+    ('ekra-ndr-065c8f74bb', 672, 3000),
+    ('ekra-ndr-776c1f0ca8', 2328, 3000),
+    ('ekra-ndr-d9a76131e1', 462, 2790),
+    ('ekra-ndr-39f506c25e', 558, 558),
+    ('ekra-ndr-e55b75376a', 582, 582),
+])
+def test_ndr_single_part_completeness(corpus, case, available, declared):
+    source, = iter_oscillograms(corpus / case / 'Input')
+    record = load_oscillogram(source)
+    assert (record.total_samples, record.expected_samples) == (available, declared)
+    if available == declared:
+        result, = iter_ekra_records([source, source])
+        assert result.source_parts == (source.resolve(),)
+    else:
+        with pytest.raises(OscillogramReadError, match='Incomplete NDR'):
+            list(iter_ekra_records([source]))
+
+
+def test_long_and_short_dfr_paths_form_one_record(corpus, tmp_path):
+    first, second = iter_oscillograms(corpus / 'ekra-dfr-226626dd23' / 'Input')
+    folder = tmp_path / ('folder' * 16)
+    folder.mkdir()
+    short = folder / 'first.dfr'
+    long = folder / ('segment' * 24 + '.dfr')
+    shutil.copyfile(first, short)
+    shutil.copyfile(second, system_path(long))
+    try:
+        assert set(iter_oscillograms(tmp_path)) == {short, long}
+        for paths in ((short, long), (long, short)):
+            rec, = iter_ekra_records(paths)
+            assert {system_path(x) for x in rec.source_parts} == {system_path(short), system_path(long)}
+    finally:
+        system_path(long).unlink()
+
+
+def test_bresler_raw_physical_channels(corpus):
+    """Compare every physical sample to the unfiltered WinBres BRSRAW1 export."""
+    folders = sorted(corpus.glob('bresler-*'))
+    assert len(folders) >= 39
+    for folder in folders:
+        source, = iter_oscillograms(folder / 'Input')
+        info = json.loads((folder / 'parser-reference.json').read_text(encoding='utf-8-sig'))
+        assert info['filter_discrete_signals'] is False
+        assert [item['sha256'] for item in info['input_files']] == [hashlib.sha256(source.read_bytes()).hexdigest()]
+        archive = folder / 'ParserReference.zip'
+        assert hashlib.sha256(archive.read_bytes()).hexdigest() == info['archive_sha256']
+        with zipfile.ZipFile(archive) as z:
+            payload = z.read('record.brsraw')
+        assert [item['sha256'] for item in info['files']] == [hashlib.sha256(payload).hexdigest()]
+        raw = io.BytesIO(payload)
+
+        def string():
+            size = 0
+            for shift in range(0, 35, 7):
+                byte, = raw.read(1)
+                size |= (byte & 127) << shift
+                if byte < 128:
+                    return raw.read(size).decode('utf8')
+            raise ValueError('invalid BRSRAW string')
+
+        assert string() == 'BRSRAW1'
+        string(), string()  # Station and device identifiers stay private.
+        start, trigger, rate, count, na, nd = struct.unpack('<qqdiii', raw.read(36))
+        rec = load_oscillogram(source)
+        assert (rec.total_samples, rec.analog_count, rec.status_count) == (count, na, nd)
+        assert rec.cfg.sample_rates == [[rate, count]]
+        for ticks, stamp in [(start, rec.cfg.start_timestamp), (trigger, rec.cfg.trigger_timestamp)]:
+            delta = stamp - datetime.min
+            assert ticks // 10 == (delta.days * 86400 + delta.seconds) * 1000000 + delta.microseconds
+        for meta, actual in zip(rec.cfg.analog_channels, rec.analog, strict=True):
+            assert string() == meta.name.strip()
+            string(), string()  # Phase and circuit inference is audited separately.
+            unit = string()
+            aliases = str.maketrans('ВАм', 'VAm')
+            assert unit.translate(aliases) == meta.unit.translate(aliases)
+            ratio, secondary, a, b = struct.unpack('<d?dd', raw.read(25))
+            assert secondary == (meta.ps == 'S')
+            np.testing.assert_allclose([meta.primary / meta.secondary, meta.multiplier, meta.offset],
+                                       [ratio, a, b], rtol=1e-12, atol=1e-12)
+            assert struct.unpack('<i', raw.read(4))[0] == count
+            adc = np.frombuffer(raw.read(4 * count), '<f4').astype(float)
+            np.testing.assert_allclose(actual, adc * a + b, rtol=1e-12, atol=1e-12)
+        for meta, actual in zip(rec.cfg.status_channels, rec.status, strict=True):
+            # The raw WinBres oracle replaces commas with dots, unlike Reference.zip.
+            assert string() == meta.name.strip().replace(',', '.')
+            assert struct.unpack('<i', raw.read(4))[0] == count
+            np.testing.assert_array_equal(actual, np.frombuffer(raw.read(count * 4), '<f4'))
+        assert raw.read() == b''
+
+
+def test_bresler_fp_physical_bits_and_export_shift(corpus, tmp_path):
+    folder = corpus / 'bresler-802479bfe1'
+    source, = iter_oscillograms(folder / 'Input')
+    data = source.read_bytes()
+    rec = load_oscillogram(source)
+    # This fixed fp/v2 fixture has 48 ADC bytes and 6 input bytes per 136-byte frame.
+    words = np.ndarray((4200, 6), dtype='u1', buffer=data, offset=52, strides=(136, 1))
+    np.testing.assert_array_equal(rec.status, np.unpackbits(words, axis=1, bitorder='little').T)
+    analog, digital, time, samples, status = vendor_reference(folder, 'bresler')
+    assert rec.analog_channel_ids == [row[1] for row in analog]
+    np.testing.assert_allclose(rec.time, time, rtol=0, atol=2e-6)
+    for meta, row, actual, expected in zip(rec.cfg.analog_channels, analog, rec.analog, samples, strict=True):
+        factor = 1.0
+        if meta.ps != row[12]:
+            factor = meta.primary / meta.secondary if meta.ps == 'S' else meta.secondary / meta.primary
+        np.testing.assert_allclose(actual * factor, expected, rtol=3e-6, atol=abs(float(row[5])) * 1.1 + 1e-6)
+    assert rec.status_channel_ids == [row[1] for row in digital]
+    assert np.flatnonzero(np.any(rec.status != status, axis=1)).tolist() == [14]
+    edges = np.flatnonzero(np.diff(rec.status[14]))
+    assert len(edges) == 8
+    assert np.count_nonzero(rec.status[14] != status[14]) == 16
+    np.testing.assert_array_equal(np.flatnonzero(np.diff(status[14])), edges + 2)
+    broken = tmp_path / 'bad.brs'
+    broken.write_bytes(data[:-4] + bytes(4))
+    with pytest.raises(OscillogramReadError):
+        load_oscillogram(broken)
+
+
+def test_bresler_corrupt_settings_do_not_fall_back(corpus, tmp_path):
+    source, = iter_oscillograms(corpus / 'bresler-a504a36c6a' / 'Input')
+    data = bytearray(source.read_bytes())
+    na, nd, nr, nl = struct.unpack_from('<4H', data, 182)
+    pos = 192 + 13 * na + 4 - na % 4
+    pos = (pos + 2 + 2 * struct.unpack_from('<H', data, pos)[0] + 3) & ~3
+    pos = (pos + 2 * sum((n + 7) // 8 for n in (nd, nr, nl)) + 3) & ~3
+    length, = struct.unpack_from('<i', data, pos)
+    assert length > 0
+    broken = tmp_path / 'bad.brs'
+    data[pos + 3 + length] ^= 1
+    broken.write_bytes(data)
+    with pytest.raises(OscillogramReadError):
+        load_oscillogram(broken)
+    struct.pack_into('<i', data, pos, 0)
+    broken.write_bytes(data)
+    with pytest.raises(OscillogramReadError):
+        load_oscillogram(broken)
 
 
 def test_res3_recovery_is_explicit(corpus):

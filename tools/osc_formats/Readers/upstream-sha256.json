@@ -1,7 +1,8 @@
 {
   "BinaryDecimal.cs": "021e0f6556c34d3dd229c0a88295053edb7414451337943487600f221a02dfd0",
   "BlackBoxReader.cs": "17e88ea044d9c97215adb0f0808bc1873dd92b90d04f453f568ce45da32e91db",
-  "BreslerReader.cs": "7fffc16acb4842ea0a604c7fa2a571536811e5f7994476686e91ed4aee697575",
+  "BreslerFpReader.cs": "80b147e52c51b440317bb62a114c0d8be120bd7574dfcda6271852ef07f5dc80",
+  "BreslerReader.cs": "d8d6a9d94106385bec6e0f8126de6d068a50daf7e43146f46e2743bf2267df6e",
   "EkraDfrReader.cs": "95fceffbaaeeec6028cf3a97066c70fdf63baeffc1b444ad8e822ac11540cfc2",
   "EkraNdrReader.cs": "e90be3bb0a60c7fc4d663deddefb18af1ba8d4b2df7698443b1d7b76c01cbdee",
   "NativeSampleBuilder.cs": "89fc947fab233352f44116129fca6ac129159b25c1723b6c2c7d6256f800841b",

@@ -23,6 +23,7 @@ import numpy as np
 import polars as pl
 
 from .format_detection import UnsupportedFormatError, detect_format
+from .inventory import system_path
 
 
 class OscillogramReadError(ValueError):
@@ -52,18 +53,26 @@ def _companion(path: Path, name: str) -> Path:
     return _companions(path, name)[0]
 
 
+def _resolve_input(path):
+    source = Path(path)
+    if os.name == 'nt' and len(os.path.abspath(source)) >= 260:
+        source = system_path(source)
+    return source.resolve(strict=True)
+
+
 def iter_oscillograms(root: str | Path):
     """Рекурсивно возвращает входные файлы без дублей DAT и продолжений ПАРМА.
 
     Части DFR/NDR остаются кандидатами: парсеры объединяют их по двоичным
     заголовкам, а не по именам файлов. Для устранения дублей составных записей
-    используйте содержимое или идентификатор записи.
+    ЭКРА при пакетном чтении используйте iter_ekra_records.
     Файлы WConfig и суточных трендов исключаются из входных файлов.
     """
     root = Path(root)
-    if not root.is_dir():
+    scan_root = system_path(root)
+    if not scan_root.is_dir():
         raise NotADirectoryError(root)
-    for path in sorted(root.rglob('*')):
+    for path in sorted(scan_root.rglob('*')):
         if not path.is_file():
             continue
         try:
@@ -72,7 +81,7 @@ def iter_oscillograms(root: str | Path):
             continue
         if path.suffix.lower() == '.dat' or re.fullmatch(r'\.d0\d+', path.suffix.lower()):
             continue
-        yield path
+        yield root / path.relative_to(scan_root)
 
 
 @dataclass
@@ -90,6 +99,9 @@ class NativeOscillogram:
     analog: list[np.ndarray]
     status: list[np.ndarray]
     recovery_requested: bool = False
+    source_parts: tuple[Path, ...] = ()
+    expected_samples: int | None = None
+    wconfig: Path | None = None
 
     @property
     def total_samples(self):
@@ -155,6 +167,18 @@ def _read_bridge_output(folder: Path, source: Path, recovery: bool) -> NativeOsc
         raise OscillogramReadError('Unsupported OscFormats protocol')
     count = metadata.pop('total_samples')
     kind = metadata.pop('format')
+    names = metadata.pop('source_parts', None)
+    expected = metadata.pop('expected_samples', None) or None
+    parts = ()
+    if names is not None:
+        if (not isinstance(names, list) or not names or
+                any(not isinstance(name, str) or Path(name).name != name or
+                    Path(name).suffix.lower() != source.suffix.lower() for name in names)):
+            raise OscillogramReadError('Invalid component list')
+        parts = tuple(source.parent / name for name in names)
+        if source not in parts or len(set(parts)) != len(parts) or any(
+                system_path(p).is_symlink() or not system_path(p).is_file() for p in parts):
+            raise OscillogramReadError('Missing or ambiguous component')
     na, nd = len(metadata['analog_channels']), len(metadata['status_channels'])
     if not isinstance(count, int) or count <= 0 or na + nd == 0:
         raise OscillogramReadError('Empty or invalid record')
@@ -171,11 +195,19 @@ def _read_bridge_output(folder: Path, source: Path, recovery: bool) -> NativeOsc
         raise OscillogramReadError('Invalid channel samples')
     for key in ('start_timestamp', 'trigger_timestamp'):
         metadata[key] = datetime.fromisoformat(metadata[key])
+    # Keep protocol fields for existing clients. COMTRADE aliases describe
+    # the original calibration, never apply it again to the sample arrays.
+    aliases = dict(n='index', ph='phase', ccbm='circuit', uu='unit', a='multiplier',
+                   b='offset', pors='ps', min='min_value', max='max_value')
     for key in ('analog_channels', 'status_channels'):
+        for channel in metadata[key]:
+            for field, alias in aliases.items():
+                if field in channel:
+                    channel[alias] = channel[field]
         metadata[key] = [SimpleNamespace(**channel) for channel in metadata[key]]
     metadata.update(analog_count=na, status_count=nd, channels_count=na + nd)
     return NativeOscillogram(str(source), kind, SimpleNamespace(**metadata), time,
-                             list(analog), list(status), recovery)
+                             list(analog), list(status), recovery, parts, expected)
 
 
 def load_oscillogram(path: str | Path, *, wconfig: str | Path | None = None,
@@ -189,7 +221,7 @@ def load_oscillogram(path: str | Path, *, wconfig: str | Path | None = None,
     NDR требует явно указанного WConfig либо WConfig.<номер> рядом с записью.
     Восстановление доступно только для НЕВА и РЭС-3 и сопровождается предупреждением.
     """
-    source = Path(path).resolve(strict=True)
+    source = _resolve_input(path)
     kind = detect_format(source)
     if recover_incomplete and kind not in ('neva', 'res3'):
         raise ValueError('recover_incomplete is supported only for NEVA and RES-3')
@@ -206,7 +238,7 @@ def load_oscillogram(path: str | Path, *, wconfig: str | Path | None = None,
         source = _companion(source, source.stem + '.do')
     config = None
     if kind == 'ekra-ndr':
-        config = Path(wconfig).resolve(strict=True) if wconfig is not None else _companion(source, 'WConfig' + source.suffix)
+        config = _resolve_input(wconfig) if wconfig is not None else _companion(source, 'WConfig' + source.suffix)
     default = Path(__file__).resolve().parents[2] / 'build' / 'osc_formats' / 'OscFormats.dll'
     executable = Path(bridge or os.environ.get('OSC_FORMATS_BRIDGE', default)).resolve()
     if not executable.is_file():
@@ -228,7 +260,35 @@ def load_oscillogram(path: str | Path, *, wconfig: str | Path | None = None,
                                 errors='replace', timeout=timeout, check=False)
         if result.returncode:
             raise OscillogramReadError(f'{source.name}: {result.stderr.strip()}')
-        return _read_bridge_output(Path(temporary), source, recover_incomplete)
+        record = _read_bridge_output(Path(temporary), source, recover_incomplete)
+        record.wconfig = config
+        return record
+
+
+def iter_ekra_records(paths, *, bridge=None):
+    """Read each assembled DFR/NDR once per batch, preserving its physical inputs.
+
+    Pass all candidate paths from an unchanged source tree. The decoder chooses
+    siblings by header. Shared WConfig files do not identify recordings.
+    """
+    seen = set()
+    for path in paths:
+        source = _resolve_input(path)
+        if system_path(source) in seen:
+            continue
+        kind = detect_format(source)
+        if kind not in ('ekra-dfr', 'ekra-ndr'):
+            raise UnsupportedFormatError('Expected an EKRA component')
+        record = load_oscillogram(source, bridge=bridge)
+        if record.format != kind or not record.source_parts:
+            raise OscillogramReadError('Rebuild OscFormats with EKRA source_parts support')
+        if kind == 'ekra-ndr' and record.expected_samples != record.total_samples:
+            raise OscillogramReadError('Incomplete NDR recording')
+        parts = {system_path(p) for p in record.source_parts}
+        if not seen.isdisjoint(parts):
+            raise OscillogramReadError('Overlapping EKRA recordings')
+        seen.update(parts)
+        yield record
 
 
 class ReadOscillogram:

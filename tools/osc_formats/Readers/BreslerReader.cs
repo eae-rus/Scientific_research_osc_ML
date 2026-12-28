@@ -7,10 +7,9 @@ namespace OscFormats.Native
   using System.IO;
   using System.IO.Compression;
   using System.Linq;
-  using System.Text;
   using System.Text.RegularExpressions;
 
-  /// <summary>Бреслер 0107, версия записи 2, встроенные именованные уставки</summary>
+  /// <summary>Физические входы Бреслер 0107/v2 и 0107fp/v2</summary>
   internal static class BreslerReader
   {
     private sealed class SettingsReader
@@ -22,7 +21,7 @@ namespace OscFormats.Native
       public SettingsReader(byte[] bytes)
       {
         using (var stream = new MemoryStream(bytes))
-        using (mReader = new BinaryReader(stream, Encoding.GetEncoding(1251)))
+        using (mReader = new BinaryReader(stream, System.Text.Encoding.GetEncoding(1251)))
         {
           if (mReader.ReadInt32() != 369431374) { throw new NotSupportedException(); }
           Skip(20);
@@ -55,7 +54,7 @@ namespace OscFormats.Native
 
       private string Text()
       {
-        return Encoding.GetEncoding(1251).GetString(mReader.ReadBytes(Count()));
+        return System.Text.Encoding.GetEncoding(1251).GetString(mReader.ReadBytes(Count()));
       }
 
       private List<Tuple<string, string>> Fields()
@@ -145,7 +144,7 @@ namespace OscFormats.Native
 
     private static string Text(Dictionary<string, object> values, string key) => (string)values[key];
     private static double Real(Dictionary<string, object> values, string key) => System.Convert.ToDouble(values[key], CultureInfo.InvariantCulture);
-    private static string Clean(string value) => value.Replace(',', '.').Replace('\r', ' ').Replace('\n', ' ');
+    private static string Clean(string value) => value.Replace(',', '.').Replace('\r', ' ').Replace('\n', ' ').Trim();
 
     private static int ChannelIndex(string value)
     {
@@ -169,8 +168,13 @@ namespace OscFormats.Native
     public static OscillogramData Read(string path)
     {
       byte[] bytes = File.ReadAllBytes(path);
-      if (bytes.Length < 192 || bytes[0] != 2 || bytes[1] != 12 || bytes[2] != 7 || bytes[4] == 11) { throw new NotSupportedException(); }
-      using (var reader = new BinaryReader(new MemoryStream(bytes)))
+      if (bytes.Length >= 4 && bytes[0] == 10 && bytes[1] == 8 && bytes[2] == 20 && bytes[3] == 3)
+        return BreslerFpReader.Read(bytes);
+      if (bytes.Length < 192 || bytes[0] != 2 || bytes[1] != 12 || bytes[2] != 7 || bytes[3] != 6 || bytes[4] == 11) { throw new NotSupportedException(); }
+      // Заголовок ограничен смещением данных: повреждённые длины не могут читать выборки
+      int headerLength = BitConverter.ToInt32(bytes, 12);
+      if (headerLength < 192 || headerLength > bytes.Length) { throw new InvalidDataException(); }
+      using (var reader = new BinaryReader(new MemoryStream(bytes, 0, headerLength)))
       {
         reader.BaseStream.Position = 8;
         int count = reader.ReadInt32();
@@ -189,8 +193,9 @@ namespace OscFormats.Native
         if (na == 0 || (long)na * 13 + 192 > dataOffset) { throw new InvalidDataException(); }
         double[] scale = new double[na];
         double[] ratio = new double[na];
+        double[] offsets = new double[na];
         for (int i = 0; i < na; i++) { scale[i] = reader.ReadUInt32() / (double)divisor / adc * Math.Sqrt(2); }
-        reader.BaseStream.Position += 4 * na;
+        for (int i = 0; i < na; i++) { offsets[i] = reader.ReadInt32() / (double)divisor; }
         for (int i = 0; i < na; i++)
         {
           ratio[i] = reader.ReadSingle();
@@ -205,38 +210,53 @@ namespace OscFormats.Native
         int[] logicIndices = Registered(reader, nl);
         int[] relayIndices = Registered(reader, nr);
         Align(reader);
-        int settingsLength = reader.ReadInt32();
-        if (settingsLength <= 0 || reader.BaseStream.Position + settingsLength > dataOffset) { throw new InvalidDataException(); }
-        var settings = new SettingsReader(Inflate(reader.ReadBytes(settingsLength))).Groups;
-        if (settings[1].Count != na || settings[4].Count != nd) { throw new InvalidDataException(); }
+        if (reader.BaseStream.Position > dataOffset) { throw new InvalidDataException(); }
+        Dictionary<int, List<Dictionary<string, object>>> settings = null;
+        // Уставки необязательны: отсутствие и нулевая длина встречаются в штатных записях
+        // Если блок присутствует, его границы, сжатие и контрольная сумма проверяются полностью
+        if (reader.BaseStream.Position < dataOffset)
+        {
+          int settingsLength = reader.ReadInt32();
+          if (settingsLength < 0 || reader.BaseStream.Position + settingsLength > dataOffset) { throw new InvalidDataException(); }
+          if (settingsLength > 0)
+          {
+            settings = new SettingsReader(Inflate(reader.ReadBytes(settingsLength))).Groups;
+            if (!settings.TryGetValue(1, out var analogSettings) || analogSettings.Count != na ||
+              !settings.TryGetValue(4, out var digitalSettings) || digitalSettings.Count != nd ||
+              !settings.TryGetValue(0, out var baseSettings) || baseSettings.Count != 1) { throw new InvalidDataException(); }
+          }
+        }
         int digitalBytes = (discreteIndices.Length + 7) / 8;
+        if (settings == null && reader.BaseStream.Position != dataOffset)
+          throw new InvalidDataException("Unexpected data after empty settings");
         int internalBytes = (relayIndices.Length + 7) / 8 + (logicIndices.Length + 7) / 8;
         int recordSize = checked(na * 2 + digitalBytes + internalBytes);
         if ((long)dataOffset + (long)recordSize * count > bytes.Length) { throw new InvalidDataException(); }
         string[] phases = new string[na];
         string[] connections = new string[na];
-        if (settings.TryGetValue(2, out var bays))
+        if (settings != null && settings.TryGetValue(2, out var bays))
         {
           foreach (var bay in bays)
           {
             int[] indices = new[] { "PhaseA", "PhaseB", "PhaseC", "ZeroSeqChannel" }.Select(key => ChannelIndex(Text(bay, key))).ToArray();
-            if (indices.Take(3).Any(i => i < 0 || i >= na)) { continue; }
+            bool complete = indices.Take(3).All(i => i >= 0 && i < na);
             for (int i = 0; i < indices.Length; i++)
             {
               if (indices[i] < 0 || indices[i] >= na) { continue; }
               phases[indices[i]] = new[] { "A", "B", "C", "N" }[i];
-              connections[indices[i]] = Clean(Text(bay, "Name"));
+              if (complete) { connections[indices[i]] = Clean(Text(bay, "Name")); }
             }
           }
         }
         var analogs = new List<AnalogChannel>();
         for (int i = 0; i < na; i++)
         {
-          var channel = settings[1][i];
-          if (types[i] > 2) { throw new NotSupportedException(); }
-          string secondary = Text(channel, "SecondaryUnit"), primary = Text(channel, "PrimaryUnit");
+          var channel = settings == null ? null : settings[1][i];
+          if (types[i] > 2 || (channel == null && types[i] == 2)) { throw new NotSupportedException(); }
+          string secondary = channel == null ? "" : Text(channel, "SecondaryUnit"), primary = channel == null ? "" : Text(channel, "PrimaryUnit");
           string unit = secondary.Length > 0 && primary.Contains(secondary) ? secondary : primary;
-          double offset = Real(channel, "Offset") * ratio[i];
+          if (unit.Length == 0) { unit = types[i] == 0 ? "V" : types[i] == 1 ? "A" : "mA"; }
+          double offset = (channel == null ? offsets[i] : Real(channel, "Offset")) * ratio[i];
           if (types[i] == 2)
           {
             scale[i] /= Math.Sqrt(2);
@@ -244,11 +264,14 @@ namespace OscFormats.Native
               (float)(Real(channel, "SensorMaxValue") - Real(channel, "SensorMinValue")));
             offset += (float)Real(channel, "SensorPhysMaxValue") - sensorScale * (float)Real(channel, "SensorMaxValue");
           }
-          analogs.Add(new AnalogChannel(i + 1, Clean(Text(channel, "Name")), phases[i] ?? "", connections[i] ?? "", unit,
-            scale[i] * ratio[i], offset, 0, short.MinValue, short.MaxValue, ratio[i], 1, SignalType.Primary));
+          string name = channel == null ? "A" + (i + 1).ToString(CultureInfo.InvariantCulture) : Clean(Text(channel, "Name"));
+          analogs.Add(new AnalogChannel(i + 1, name, phases[i] ?? "", connections[i] ?? "", unit,
+            scale[i] * ratio[i], offset, 0, short.MinValue, short.MaxValue, ratio[i], 1, types[i] != 2 && ratio[i] == 1 ? SignalType.Secondary : SignalType.Primary));
         }
+        // Assumptions for this decoder: normal state false, 50 Hz and trigger
+        // at record start. These are not independently observed event data.
         var discretes = discreteIndices.Select((index, number) => new DiscreteChannel(number + 1,
-          Text(settings[4][index], "Name"), "", "", false)).ToList();
+          settings == null ? "D" + (index + 1).ToString(CultureInfo.InvariantCulture) : Text(settings[4][index], "Name"), "", "", false)).ToList();
         float[][] analogColumns = new float[na][];
         for (int c = 0; c < na; c++) { analogColumns[c] = new float[count]; }
         bool[][] discreteColumns = new bool[discreteIndices.Length][];
@@ -276,8 +299,8 @@ namespace OscFormats.Native
         }
         var configuration = new ConfigurationHandler
         {
-          StationName = Clean(Text(settings[0][0], "FSubstationName")),
-          DeviceId = Clean(Text(settings[0][0], "FTerminalName")),
+          StationName = settings == null ? "" : Clean(Text(settings[0][0], "FSubstationName")),
+          DeviceId = settings == null ? BitConverter.ToInt16(bytes, 172).ToString(CultureInfo.InvariantCulture) : Clean(Text(settings[0][0], "FTerminalName")),
           Version = ComtradeVersion.V1999,
           AnalogChannels = analogs,
           DiscreteChannels = discretes,

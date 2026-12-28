@@ -20,11 +20,13 @@ internal static class Program
                 throw new ArgumentException("format source output-directory recover-incomplete [wconfig]");
             string source = Path.GetFullPath(args[1]);
             bool recover = bool.Parse(args[3]);
+            string[] sourceParts = null;
+            int expectedSamples = 0;
             OscillogramData record = args[0] switch
             {
                 "parma" => ParmaDoConverter.Read(source),
-                "ekra-dfr" => EkraDfrReader.Read(source),
-                "ekra-ndr" => EkraNdrReader.Read(source, args.Length == 5 ? args[4] : throw new ArgumentException("WConfig required")),
+                "ekra-dfr" => EkraDfrReader.Read(source, out sourceParts),
+                "ekra-ndr" => EkraNdrReader.Read(source, out sourceParts, out expectedSamples, args.Length == 5 ? args[4] : throw new ArgumentException("WConfig required")),
                 "bresler" => BreslerReader.Read(source),
                 "blackbox" => BlackBoxReader.Read(source),
                 "neva" => NevaReader.Read(source, recover),
@@ -44,6 +46,7 @@ internal static class Program
             var metadata = new
             {
                 protocol = 1, format = args[0], total_samples = record.Time.Count,
+                source_parts = sourceParts, expected_samples = expectedSamples,
                 station_name = cfg.StationName, rec_dev_id = cfg.DeviceId,
                 frequency = cfg.Frequency, start_timestamp = cfg.StartTime, trigger_timestamp = cfg.TriggerTime,
                 sample_rates = cfg.SampleRates.Select(r => new double[] { r.SamplingFrequency, r.LastSampleNumber }),

@@ -134,9 +134,10 @@ namespace OscFormats.Native
 
 
 
-    public static OscillogramData Read(string path)
+    public static OscillogramData Read(string path, out string[] sourceParts)
     {
       var segments = ReadSegments(path);
+      sourceParts = segments.Select(s => Path.GetFileName(s.Path)).ToArray();
       Segment first = segments[0];
       if (first.First != 1 || first.Count == 0) { throw new InvalidDataException(); }
       byte[] data = first.Bytes;
