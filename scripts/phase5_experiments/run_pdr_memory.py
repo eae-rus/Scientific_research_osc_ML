@@ -19,7 +19,7 @@ from osc_tools.ml.dataset_registry import create_source
 from osc_tools.ml.phase5_contracts import TimebaseContract
 from osc_tools.pdr.signal_analysis import derive_missing_currents
 from osc_tools.pdr.h123_memory import H123Memory
-from osc_tools.pdr.memory_stability import lanes, stable_grid, switching_cost
+from osc_tools.pdr.memory_stability import lanes, stable_grid, switching_cost, sparse_switching_cost
 from osc_tools.pdr.pdr_trainer import pdr_combined_loss
 from osc_tools.pdr.temporal_metrics import temporal_metrics
 from scripts.phase5_experiments.evaluate_pdr_expert_holdout import _config_from_json
@@ -33,9 +33,26 @@ BASE = ROOT / "experiments/phase5/pdr_expert_snapshot_5_stride5_h123_deep24_phas
 OUT = BASE.with_name(BASE.name + "_memory")
 
 
-def load_model(device, use_graphs=True, source=BASE):
+class PlainH123(torch.nn.Module):
+    """Standard backbone and classifier. No recurrent state or adapter parameters."""
+    frozen_core = False
+
+    def __init__(self, backbone, head):
+        super().__init__()
+        self.base = backbone.requires_grad_(True)
+        self.head = head.requires_grad_(True)
+
+    def forward(self, f, p):
+        features = self.base(f.transpose(1, 2), mode="features",
+                             provenance=p.transpose(1, 2))["features"]
+        return self.head(features)
+
+
+def load_model(device, use_graphs=True, source=BASE, *, plain=False):
     cfg = _config_from_json(source / "config.json")
     model, head, _ = _build_model(cfg, None, source / "latest_checkpoint.pt")
+    if plain:
+        return PlainH123(model, head).to(device)
     net = H123Memory(model, head).to(device)
     net.use_graphs = use_graphs
     return net
@@ -215,7 +232,8 @@ def _batch_pass(net, batch, optimizer, verify, width):
 
         f, p, y, valid, stable = map(pack, tensors)
     T, B = y.shape
-    if optimizer is not None and not net.frozen_core:
+    plain = isinstance(net, PlainH123)
+    if plain or (optimizer is not None and not net.frozen_core):
         h, mask = f, p
     else:
         h, mask = zip(
@@ -226,14 +244,22 @@ def _batch_pass(net, batch, optimizer, verify, width):
         )
         h = torch.cat(h).view(T, B, 5, 128)
         mask = torch.cat(mask).view(T, B, 5)
-    history = f.new_zeros(B, 4, 195)
+    history = None if plain else f.new_zeros(B, 4, 195)
     if optimizer:
         optimizer.zero_grad(set_to_none=True)
     losses = []
     totals = f.new_zeros(6)
     n_valid = valid.sum().clamp_min(1)
     for t in range(T):
-        out, history = recurrent_step(net, h[t], mask[t], history, t % 5)
+        if plain:
+            # Evaluate all windows in one loss block together, preserving the
+            # same time order, masks and gradient boundaries as in stable.
+            if t % 5 == 0:
+                block = net(f[t:t+5].flatten(0,1), p[t:t+5].flatten(0,1))
+            offset = (t % 5) * B
+            out = {k: block[k][offset:offset+B] for k in ("logits", "applicability_logit")}
+        else:
+            out, history = recurrent_step(net, h[t], mask[t], history, t % 5)
         if verify and t in (0, 4, 10):
             ref = net.head(
                 net.base(
@@ -263,7 +289,8 @@ def _batch_pass(net, batch, optimizer, verify, width):
             weighted = loss * active.sum()
             if width > 1:
                 guard = stable[start : t + 1].reshape(-1, records)
-                variation, previous, edges = switching_cost(
+                cost = sparse_switching_cost if plain and net.scattered else switching_cost
+                variation, previous, edges = cost(
                     logits.reshape(-1, records, 3),
                     target.reshape(-1, records),
                     guard,
@@ -273,7 +300,8 @@ def _batch_pass(net, batch, optimizer, verify, width):
                 weighted = weighted + net.stability_weight * variation
             if optimizer:
                 (weighted / n_valid).backward()
-            history = history.detach()
+            if not plain:
+                history = history.detach()
             losses.clear()
             pred = torch.where(logits[:, 2] >= 0, logits[:, :2].argmax(1), -999)
             totals[:3] += torch.stack(
@@ -289,6 +317,129 @@ def _batch_pass(net, batch, optimizer, verify, width):
     return totals.detach().cpu().numpy()
 
 
+def sample_zones(records, rng, count, size):
+    """Select independent runs of adjacent grid points. None means fixed validation."""
+    candidates = []
+    for record in records:
+        _, _, _, _, tb, y, mask = record
+        rate = tb.sampling_rate_hz
+        shift = 0 if rng is None else int(rng.integers(max(1, round(rate / 1000))))
+        ends, valid, stable = stable_grid(y, mask, rate, tb.spp, shift)
+        starts = np.flatnonzero(np.convolve(valid.astype(int), np.ones(size, int),
+                                             mode="valid") == size)
+        if not len(starts):
+            continue
+        # Bias part of the training draw towards the vicinity of an expert edge.
+        edges = np.flatnonzero(y[1:] != y[:-1]) + 1
+        centers = ends[starts + size // 2]
+        radius = round(rate * .050)
+        near = starts[np.searchsorted(edges, centers - radius) !=
+                      np.searchsorted(edges, centers + radius, side="right")]
+        candidates.append((record, ends, stable, starts, near))
+    if not candidates:
+        raise ValueError("No supervised zones")
+    if rng is not None:
+        if count < len(candidates):
+            raise ValueError("Increase samples_per_epoch for full record coverage")
+        quota = np.full(len(candidates), count // len(candidates))
+        quota[rng.permutation(len(candidates))[:count % len(candidates)]] += 1
+    zones = []
+    for i, (record, ends, stable, starts, near) in enumerate(candidates):
+        if rng is None:
+            # Fixed, non-overlapping validation zones, at most 256 points per file.
+            spaced = []
+            for start in starts:
+                if not spaced or start >= spaced[-1] + size:
+                    spaced.append(start)
+            chosen = np.asarray(spaced)[np.linspace(0, len(spaced)-1,
+                                      min(256 // size, len(spaced)), dtype=int)]
+        else:
+            n = quota[i]
+            k = rng.binomial(n, .5) if len(near) else 0
+            chosen = np.r_[rng.choice(near, k), rng.choice(starts, n-k)]
+        idx = chosen[:, None] + np.arange(size)
+        guard = stable[idx]
+        guard[:, 0] = False  # Never compare different zones.
+        samples = ends[idx].ravel()
+        f, p = windows(record, samples)
+        tensors = (f, p, torch.as_tensor(record[5][samples], dtype=torch.long),
+                   torch.ones(len(samples), dtype=torch.bool), torch.from_numpy(guard.ravel()))
+        zones.extend(zip(*(t.split(size) for t in tensors)))
+    if rng is not None:
+        rng.shuffle(zones)
+    return zones
+
+
+def sample_points(records, rng, count, size):
+    """Random timestamps, grouped by record only for computing the loss."""
+    candidates = []
+    for record in records:
+        _, _, _, _, tb, y, mask = record
+        valid = np.flatnonzero(mask)
+        valid = valid[valid >= 10 * tb.spp - 1]
+        if not len(valid):
+            continue
+        edges = np.flatnonzero(y[1:] != y[:-1]) + 1
+        radius = round(tb.sampling_rate_hz * .050)
+        near = valid[np.searchsorted(edges, valid - radius) !=
+                     np.searchsorted(edges, valid + radius, side="right")]
+        candidates.append((record, valid, near, edges))
+    if not candidates:
+        raise ValueError("No supervised timestamps")
+    if rng is not None:
+        if count < len(candidates):
+            raise ValueError("Increase samples_per_epoch for full record coverage")
+        quota = np.full(len(candidates), count // len(candidates))
+        quota[rng.permutation(len(candidates))[:count % len(candidates)]] += 1
+    groups = []
+    for i, (record, valid, near, edges) in enumerate(candidates):
+        if rng is None:
+            n = min(256, len(valid))
+            samples = valid[np.linspace(0, len(valid)-1, n, dtype=int)]
+        else:
+            n = size * quota[i]
+            k = min(len(near), rng.binomial(n, .5))
+            focused = rng.choice(near, k, replace=False)
+            pool = np.setdiff1d(valid, focused, assume_unique=True)
+            rest = rng.choice(pool, min(len(pool), n-k), replace=False)
+            extra = rng.choice(valid, n-k-len(rest))
+            samples = np.sort(np.r_[focused, rest, extra])
+        # No allowance for missed transitions elsewhere. Exclude even a brief
+        # transition hidden between two equal expert labels on the sparse grid.
+        segment = np.searchsorted(edges, samples, side="right")
+        guard = np.r_[False, (np.diff(segment) == 0) & (np.diff(samples) > 0)]
+        guard[::size] = False
+        f, p = windows(record, samples)
+        tensors = (f, p, torch.as_tensor(record[5][samples], dtype=torch.long),
+                   torch.ones(len(samples), dtype=torch.bool), torch.from_numpy(guard))
+        groups.extend(zip(*(t.split(size) for t in tensors)))
+    if rng is not None:
+        rng.shuffle(groups)
+    return groups
+
+
+def zone_epoch(net, records, optimizer, seed, smoke, verify, batch_size, label):
+    size = net.zone_size
+    sample = sample_points if net.scattered else sample_zones
+    if optimizer is None:
+        if not hasattr(net, "_validation_zones"):
+            net._validation_zones = sample(records, None, 0, size)
+        zones = net._validation_zones
+    else:
+        count = max(len(records), batch_size // size) if smoke else net.zone_points // size
+        zones = sample(records, np.random.default_rng(seed), count, size)
+    step = batch_size // size
+    if smoke:
+        zones = zones[:step]
+    progress = ProgressReporter(label, (len(zones)+step-1)//step, "пак.")
+    total = np.zeros(6)
+    for i in range(0, len(zones), step):
+        total += batch_pass(net, zones[i:i+step], optimizer, verify=verify and i==0, width=size)
+        progress.update(i//step+1)
+    progress.finish()
+    return epoch_metrics(net, total, True)
+
+
 def epoch(
     net,
     records,
@@ -300,6 +451,8 @@ def epoch(
     batch_size,
     label,
 ):
+    if isinstance(net, PlainH123):
+        return zone_epoch(net, records, optimizer, seed, smoke, verify, batch_size, label)
     rng = np.random.default_rng(seed) if optimizer else None
     records = sorted(records, key=lambda r: len(r[5]) / r[4].sampling_rate_hz)
     fine = getattr(net, "stability_weight", None) is not None
@@ -324,6 +477,10 @@ def epoch(
         )
         progress.update(i + 1)
     progress.finish()
+    return epoch_metrics(net, total, fine)
+
+
+def epoch_metrics(net, total, fine):
     if not total[2]:
         raise ValueError("No supervised positions")
     result = dict(
@@ -349,6 +506,16 @@ def dense(net, record):
     ends = np.arange(tb.spp - 1, len(y))
     f, p = windows(record, ends)
     device = next(net.parameters()).device
+    if isinstance(net, PlainH123):
+        parts = []
+        for x, z in zip(f.split(512), p.split(512)):
+            out = net(x.to(device), z.to(device))
+            parts.append(torch.stack((out["logits"].softmax(1)[:, 1],
+                                      out["applicability_logit"].sigmoid()), 1))
+        probs = torch.cat(parts).cpu().numpy()
+        pred = np.full(len(y), -1)
+        pred[ends] = np.where(probs[:, 1] >= .5, (probs[:, 0] > .5).astype(int), -1)
+        return pred, probs
     cache = f.new_zeros(longer + len(ends), 195, device=device)
     offset = longer
     answers = []
@@ -409,6 +576,9 @@ def summarize(folder, rows, base_hash, action):
         raise ValueError("Incomplete paired data, check pdr_engineering_review_phase")
     summary = _summarize_engineering(paired, 2000)
     summary["base_sha256"] = base_hash
+    if folder.parent.name.endswith("_plain_stable"):
+        summary["experiment"] = "plain_stable"
+        summary["memory"] = "Plain H123-D24 with stability loss, no feedback"
     summary["stable_switches"] = {
         source: {
             key: sum(
@@ -464,13 +634,20 @@ def run(
     checkpoint="latest",
     stability_weight=0.25,
     patience=10,
+    zone_size=8,
+    zone_points=20000,
+    scattered=True,
 ):
-    if experiment not in ("joint", "frozen", "stable", "control"):
+    if experiment not in ("joint", "frozen", "stable", "control", "plain_stable"):
         raise ValueError(experiment)
     directory = (
         OUT if experiment == "joint" else OUT.with_name(OUT.name + "_" + experiment)
     )
-    fine = experiment in ("stable", "control")
+    plain = experiment == "plain_stable"
+    if plain:
+        suffix = "_random_plain_stable" if scattered else "_plain_stable"
+        directory = BASE.with_name(BASE.name + suffix)
+    fine = experiment in ("stable", "control", "plain_stable")
     source = BASE.with_name(BASE.name.replace("expert", "weak")) if fine else BASE
     if fine:
         if experiment == "control":
@@ -506,8 +683,9 @@ def run(
 
     torch.manual_seed(42)
     torch.set_num_threads(2)
-    print(f"РНМ H123-D24 с памятью | {action} | {device} | {directory}", flush=True)
-    net = load_model(device, use_graphs, source)
+    variant = "без памяти" if plain else "с памятью"
+    print(f"РНМ H123-D24 {variant} | {action} | {device} | {directory}", flush=True)
+    net = load_model(device, use_graphs, source, plain=plain)
     if experiment == "frozen":
         net.freeze_core()
     if fine:
@@ -529,15 +707,25 @@ def run(
         weight_decay=weight_decay,
         source=source.name,
     )
+    if plain:
+        if not (2 <= zone_size <= 256 and batch_size % zone_size == 0
+                and zone_points > 0 and zone_points % batch_size == 0):
+            raise ValueError("Check ZONE_SIZE, BATCH_SIZE and SAMPLES_PER_EPOCH")
+        net.scattered = scattered
+        net.zone_points, net.zone_size = zone_points, zone_size
+        config.update(scattered=scattered, zone_size=zone_size, zone_points=zone_points,
+                      cosine_epochs=epochs, eta_min=1e-6)
     stale = 0
     if fine:
         config.update(
-            stability_weight=stability_weight, guard_ms=5, step_ms=1, patience=patience
+            stability_weight=stability_weight, guard_ms=5, step_ms=None if plain and scattered else 1, patience=patience
         )
     base_hash = hashlib.sha256(
         (source / "latest_checkpoint.pt").read_bytes()
     ).hexdigest()
     opt = torch.optim.AdamW(params, lr=learning_rate, weight_decay=weight_decay)
+    if plain:
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=1e-6)
     path = directory / "latest.pt"
     if action in ("validation", "rtds"):
         path = directory / (
@@ -558,6 +746,8 @@ def run(
         if action == "train":
             _check_resume_config(ck.get("run_config", config), config)
             opt.load_state_dict(ck["optimizer"])
+            if plain:
+                scheduler.load_state_dict(ck["scheduler"])
             best = ck.get("best_loss", best)
             stale = ck.get("stale", 0)
         start = ck["epoch"] + 1
@@ -679,6 +869,10 @@ def run(
         row = dict(
             epoch=n, train=metrics, validation=check, seconds=time.monotonic() - t
         )
+        if plain:
+            row["learning_rate"] = opt.param_groups[0]["lr"]
+            print(f"Шаг AdamW {row['learning_rate']:.6g} | точек {metrics['points']}")
+            scheduler.step()
         if fine:
             row["selection_loss"] = selection
 
@@ -705,14 +899,15 @@ def run(
                     net.base.encoder_blocks[-1],
                     net.head.class_head,
                     net.head.applicability_head,
-                    net.adapter[-1],
+                    *((net.adapter[-1],) if not plain else ()),
                 )
             ):
                 assert any(
                     p.grad is not None and p.grad.abs().sum() > 0
                     for p in part.parameters()
                 )
-            assert net.adapter[-1].weight.abs().sum() > 0
+            if not plain:
+                assert net.adapter[-1].weight.abs().sum() > 0
         else:
             improved = selection < best
             best = min(selection, best)
@@ -726,6 +921,7 @@ def run(
                     run_config=config,
                     model=net.state_dict(),
                     optimizer=opt.state_dict(),
+                    **({"scheduler": scheduler.state_dict()} if plain else {}),
                     epoch=n,
                 ),
                 tmp,
@@ -752,13 +948,16 @@ def run_manual():
     """Настройки ручного запуска через F5."""
     # Режимы: smoke — короткая проверка, train — обучение выбранного варианта.
     # validation — экспертные записи, rtds — обе секции, gallery — повторный экспорт.
-    ACTION = "rtds"
+    ACTION = "train"
     # stable — обучение со штрафом за переключения, control — без штрафа.
-    EXPERIMENT = "stable"  # frozen — этап 3, joint — прежнее совместное обучение
+    EXPERIMENT = "plain_stable"  # frozen — этап 3, joint — прежнее совместное обучение
     CHECKPOINT = "latest"  # Только для validation/rtds после обучения.
     RESUME = False  # True — продолжить с latest.pt после прерывания.
     EPOCHS = 100  # Целевая эпоха с учётом уже пройденных.
-    BATCH_SIZE = 32  # Число осциллограмм в пакете.
+    BATCH_SIZE = 32  # Четыре группы по восемь точек.
+    SCATTERED = True  # Случайные точки по всей записи. False — соседние точки.
+    ZONE_SIZE = 8
+    SAMPLES_PER_EPOCH = 20_000
     LEARNING_RATE = 1e-4
     WEIGHT_DECAY = 1e-4
     DEVICE = "cuda"  # auto | cuda | cpu
@@ -769,7 +968,8 @@ def run_manual():
     EXPORT_COMTRADE = True  # Дополнительно копии CFG/DAT с ответами РНМ.
     GALLERY_EPOCH = EPOCHS  # Только для gallery, без повторного расчёта сети.
 
-    # Только stable и control. Обе серии начинают с 300-й эпохи учителя.
+    # plain_stable — обычная H123-D24 без памяти со штрафом.
+    # Для plain_stable, stable и control. Обе серии начинают с 300-й эпохи учителя.
     FINE_BATCH_SIZE = 8  # пять временных позиций каждой записи считаются параллельно
     FINE_LEARNING_RATE = 2e-5
     STABILITY_WEIGHT = 0.25  # control автоматически использует ноль
@@ -788,6 +988,9 @@ def run_manual():
         checkpoint=args.checkpoint,
         resume=args.resume,
         epochs=EPOCHS,
+        zone_size=ZONE_SIZE,
+        zone_points=SAMPLES_PER_EPOCH,
+        scattered=SCATTERED,
         batch_size=FINE_BATCH_SIZE if fine else BATCH_SIZE,
         learning_rate=FINE_LEARNING_RATE if fine else LEARNING_RATE,
         weight_decay=WEIGHT_DECAY,

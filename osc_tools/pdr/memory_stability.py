@@ -52,3 +52,24 @@ def switching_cost(logits, target, stable, previous=None):
         states = torch.where(joined[..., 1] >= 0.5, (joined[..., 0] > 0.5).long(), -1)
         switches = ((states[1:] != states[:-1]) & stable).sum()
     return variation, soft[-1:].detach(), switches
+
+
+def sparse_switching_cost(logits, target, stable, previous=None):
+    """Soft count of excess state changes within constant reference intervals.
+
+    Each column is one independently sampled group. Total variation between
+    two categorical distributions tends to 0/1 for confident equal/unequal
+    decisions. A change in the reference permits one change on that pair only.
+    """
+    if previous is not None:
+        raise ValueError("Independent groups cannot share history")
+    direction = torch.sigmoid(2 * (logits[..., 1] - logits[..., 0]))
+    valid = torch.sigmoid(2 * logits[..., 2])
+    prob = torch.stack((1-valid, valid*(1-direction), valid*direction), dim=-1)
+    tv = .5 * (prob[1:] - prob[:-1]).abs().sum(-1)
+    allowed = stable[1:] & (target[1:] == target[:-1])
+    penalty = (tv * allowed).sum()
+    with torch.no_grad():
+        decision = torch.where(valid >= .5, (direction > .5).long(), -1)
+        switches = ((decision[1:] != decision[:-1]) & allowed).sum()
+    return penalty, None, switches
