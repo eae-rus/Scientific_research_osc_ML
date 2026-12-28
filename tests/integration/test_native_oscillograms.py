@@ -162,6 +162,32 @@ def test_dfr_any_part_is_same_record(corpus, case, count, tmp_path):
         np.testing.assert_array_equal(first.status, rec.status)
 
 
+def test_ndr_batch_keeps_records_and_config_numbers_separate(corpus, tmp_path):
+    expected = {}
+    for case, suffix in [('ekra-ndr-33fe7f5e57', '.017'), ('ekra-ndr-de3de4fc08', '.017'),
+                         ('ekra-ndr-33fe7f5e57', '.018')]:
+        folder = corpus / case / 'Input'
+        config, = [p for p in folder.iterdir() if p.stem.lower() == 'wconfig']
+        target = tmp_path / ('WConfig' + suffix)
+        if target.exists():
+            assert target.read_bytes() == config.read_bytes()
+        else:
+            shutil.copyfile(config, target)
+        parts = list(iter_oscillograms(folder))
+        copies = frozenset(shutil.copyfile(p, tmp_path / p.with_suffix(suffix).name) for p in parts)
+        expected[copies] = (target, load_oscillogram(parts[0]))
+
+    paths = list(iter_oscillograms(tmp_path))
+    assert len(paths) == 6
+    for record in iter_ekra_records([*reversed(paths), *paths]):
+        config, original = expected.pop(frozenset(record.source_parts))
+        assert record.wconfig == config
+        np.testing.assert_array_equal(record.time, original.time)
+        np.testing.assert_array_equal(record.analog, original.analog)
+        np.testing.assert_array_equal(record.status, original.status)
+    assert not expected
+
+
 @pytest.mark.parametrize('case', ['ekra-ndr-33fe7f5e57', 'ekra-ndr-de3de4fc08'])
 def test_ndr_any_fragment_requires_matching_config(corpus, case, tmp_path):
     folder = corpus / case / 'Input'

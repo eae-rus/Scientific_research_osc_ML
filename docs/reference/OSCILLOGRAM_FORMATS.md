@@ -59,7 +59,10 @@ dotnet publish tools/osc_formats/OscFormats.csproj -c Release -o build/osc_forma
 Для чтения достаточно .NET 8 Runtime. Интернет, APScilloscope и NuGet-пакеты
 во время чтения не нужны. COMTRADE не требует .NET вообще.
 Для нестандартного расположения задайте `OSC_FORMATS_BRIDGE` или аргумент `bridge`
-с путём к `OscFormats.dll`; рядом должны быть остальные файлы публикации.
+с путём к `OscFormats.dll`. Для запуска через `dotnet` проверен комплект из
+`OscFormats.dll`, `OscFormats.deps.json` и `OscFormats.runtimeconfig.json`
+из одной публикации. Поместите их в один каталог. Отладочные символы PDB
+и файл EXE для этого способа запуска не требуются.
 
 ```python
 from osc_tools.io.oscillogram import load_oscillogram, iter_oscillograms

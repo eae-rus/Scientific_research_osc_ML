@@ -8,6 +8,26 @@ from osc_tools.pdr.memory_stability import stable_grid, lanes, switching_cost
 from osc_tools.pdr.h123_memory import H123Memory
 
 
+def test_plain_zones_keep_order_and_reset_pairs(monkeypatch):
+    from types import SimpleNamespace
+    from scripts.phase5_experiments import run_pdr_memory as runner
+
+    tb = SimpleNamespace(sampling_rate_hz=1000, spp=20)
+    y = np.arange(800) >= 500
+    records = [(i, None, None, None, tb, y, np.ones_like(y)) for i in range(3)]
+    monkeypatch.setattr(runner, "windows", lambda r, ends: (
+        torch.tensor(ends), torch.full((len(ends),), r[0])))
+    zones = runner.sample_zones(records, np.random.default_rng(43), 10, 8)
+    assert sorted(np.bincount([int(z[1][0]) for z in zones])) == [3, 3, 4]
+    for ends, _, target, valid, guard in zones:
+        assert valid.all() and not guard[0]
+        assert torch.all(ends.diff() == 1)
+        assert not guard[1:][target.diff() != 0].any()
+    fixed = runner.sample_zones(records, None, 0, 8)
+    assert len(fixed) == 3 * 32
+    assert len(torch.unique(torch.cat([z[0] for z in fixed[:32]]))) == 256
+
+
 @pytest.mark.parametrize("rate", [600, 800, 1000, 1200, 1600, 6400])
 def test_physical_history_and_edges(rate):
     y = np.ones(rate, dtype=int)
@@ -87,3 +107,40 @@ def test_only_adapter_updates_after_train_call():
         )
     finally:
         torch.set_num_threads(threads)
+
+
+def test_random_points_exclude_hidden_changes_and_record_boundaries(monkeypatch):
+    from types import SimpleNamespace
+    from scripts.phase5_experiments import run_pdr_memory as runner
+
+    tb = SimpleNamespace(sampling_rate_hz=1000, spp=20)
+    y = np.ones(2000, dtype=int)
+    y[400:420] = 0
+    mask = np.zeros_like(y, dtype=bool)
+    mask[np.arange(250, 1900, 100)] = True
+    monkeypatch.setattr(runner, "windows", lambda r, ends: (
+        torch.tensor(ends), torch.full((len(ends),), r[0])))
+    records = [(i, None, None, None, tb, y, mask) for i in range(3)]
+    groups = runner.sample_points(records, None, 0, 8)
+    assert not groups[0][4][2]  # 350 -> 450 straddles two edges
+    groups = runner.sample_points(records, np.random.default_rng(43), 6, 8)
+    assert len(groups) == 6
+    for ends, _, _, _, guard in groups:
+        assert not guard[0]
+        assert (ends.diff() >= 100).all()
+
+
+def test_sparse_penalty_counts_returns_without_cross_record_pairs():
+    from osc_tools.pdr.memory_stability import sparse_switching_cost
+
+    logits = torch.tensor([[[0., 6., 6.]], [[6., 0., 6.]], [[0., 6., 6.]]],
+                          requires_grad=True)
+    y = torch.ones((3, 1), dtype=torch.long)
+    guard = torch.tensor([[False], [True], [True]])
+    cost, _, count = sparse_switching_cost(logits, y, guard)
+    assert count == 2 and cost.item() == pytest.approx(2., abs=.001)
+    cost.backward()
+    assert logits.grad.abs().sum() > 0
+    y[1] = 0
+    cost, _, count = sparse_switching_cost(logits, y, guard)
+    assert count == 0 and cost == 0

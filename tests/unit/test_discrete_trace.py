@@ -89,6 +89,20 @@ def test_two_packings_with_repeated_names_and_simultaneous_edges():
         analyze(source, *outputs, codes, lambda *args: None)
 
 
+def test_unversioned_ascii_requires_consistent_legacy_fields():
+    cfg = ("demo,test\n3,1A,2D\n1,U,,,V,1,0,0,-10,10\n1, A,0\n2,B,1\n"
+           "50\n1\n1200,2\n01/01/99,00:00:00.000000\n01/01/99,00:00:00.000000\nASCII\n")
+    data = b"1,0,7,0,1\r\n2,833,9,1,0\r\n\x1a"
+    result = decode(cfg.encode(), data, "ascii")
+    assert result.names == [" A", "B"]
+    assert result.ticks.tolist() == [0, 833]
+    assert result.bits.tolist() == [[0, 1], [1, 0]]
+    for old, new in [("demo,test", "demo,test,1999"), ("ASCII", "BINARY"),
+                     (" A,0", " A,,,0"), ("-10,10", "-10,10,1,1,S")]:
+        with pytest.raises(ValueError):
+            decode(cfg.replace(old, new).encode(), data, "ascii")
+
+
 def test_binary_word_boundary_and_unused_bits():
     cfg = ("demo,test,1999\n17,0A,17D\n" +
            "".join(f"{i},name,,,0\n" for i in range(1, 18)) +

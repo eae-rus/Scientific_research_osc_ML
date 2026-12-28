@@ -29,9 +29,15 @@ def decode(cfg: bytes, dat: bytes, encoding: str, *, ekra_ndr=False) -> Record:
         raise ValueError("invalid counts")
     a, d = int(analog[:-1]), int(digital[:-1])
     offset = 2 + a + d
-    if min(a, d) < 0 or a + d != int(total) or not d or len(lines) < offset + 7:
+    if min(a, d) < 0 or a + d != int(total) or not d or len(lines) < offset + 6:
         raise ValueError("unsupported channel layout")
-    if int(lines[offset + 1]) != 1 or float(lines[offset + 6]) != 1:
+    kind = lines[offset + 5].strip()
+    # The unversioned 1991 ASCII profile has no TIMEMULT or digital phase fields.
+    legacy = (len(lines) == offset + 6 and kind == "ASCII" and len(lines[0].split(",")) == 2
+              and all(len(row.split(",")) == 10 for row in lines[2:2+a]))
+    if len(lines) == offset + 6 and not legacy:
+        raise ValueError("unsupported channel layout")
+    if int(lines[offset + 1]) != 1 or (not legacy and float(lines[offset + 6]) != 1):
         raise ValueError("expected one rate and TIMEMULT=1")
     frequency, end = single_rate_fields(lines[offset + 2], ekra_ndr=ekra_ndr)
     rate = float(frequency) if ekra_ndr else int(frequency)
@@ -41,10 +47,9 @@ def decode(cfg: bytes, dat: bytes, encoding: str, *, ekra_ndr=False) -> Record:
     if min(rate, count) <= 0 or "." in lines[offset + 3] and len(lines[offset + 3].split(".")[-1].strip()) > 6:
         raise ValueError("unsupported clock")
     labels = [line.split(",") for line in lines[2 + a:offset]]
-    if any(len(fields) != 5 for fields in labels):
+    if any(len(fields) != (3 if legacy else 5) for fields in labels):
         raise ValueError("unexpected digital row")
     names = [fields[1] for fields in labels]  # Leading spaces belong to legacy dictionary keys.
-    kind = lines[offset + 5].strip()
     if kind == "ASCII":
         values = np.loadtxt(BytesIO(dat.removesuffix(b"\x1a")), delimiter=",", ndmin=2, comments=None)
         if values.shape != (count, 2 + a + d) or not np.isin(values[:, 2+a:], [0, 1]).all():
