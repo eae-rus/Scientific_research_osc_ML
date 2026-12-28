@@ -5,7 +5,20 @@ import struct
 
 import pytest
 
-from osc_tools.io.comtrade_pair import inspect_dat, parse_cfg, prepare_one, verify_one
+from osc_tools.io.comtrade_pair import inspect_dat, parse_cfg, prepare_one, split_cff, verify_one
+
+
+@pytest.mark.parametrize("inf,hdr", [(b"", b"  header  \r\n"), (b"\xff\x80\n\n", b"")])
+def test_split_cff_preserves_payloads_and_stops_at_binary(inf, hdr):
+    dat = b"\xff\x00\n--- file type: CFG ---\r\n\x00"
+    raw = (b"--- file type: CFG ---\r\nconfig\r\n--- file type: INF ---\r\n" + inf +
+           b"--- file type: HDR ---\n" + hdr +
+           b"--- file type: DAT FLOAT32: %010d ---\r\n" % len(dat) + dat)
+    assert split_cff(raw) == {"CFG": b"config\r\n", "INF": inf, "HDR": hdr, "DAT": dat}
+    for invalid in (raw[:-1], raw + b"\n", raw.replace(b"HDR", b"INF"),
+                    raw.replace(b"INF", b"BAD"), b"prefix\n" + raw):
+        with pytest.raises(ValueError):
+            split_cff(invalid)
 
 
 @pytest.fixture
@@ -23,6 +36,16 @@ def pair(tmp_path):
     path.with_suffix(".dat").write_bytes(b"1,0,3,0\n2,1000,2,1\n3,2000,0,0\n")
     path.with_suffix(".hdr").write_bytes(b"SECRET")
     return path, stage
+
+
+def test_cff_cfg_allows_lowercase_format_and_one_separator_line_only(pair):
+    raw = pair[0].read_bytes().replace(b"ASCII", b"float32") + b"\r\n"
+    with pytest.raises(ValueError, match="tail"):
+        parse_cfg(raw)
+    cfg = parse_cfg(raw, cff=True)
+    assert cfg.kind == "FLOAT32" and "float32\r\n" in cfg.lines
+    with pytest.raises(ValueError, match="tail"):
+        parse_cfg(raw + b"extra\r\n", cff=True)
 
 
 def test_private_companions_and_variants(pair):

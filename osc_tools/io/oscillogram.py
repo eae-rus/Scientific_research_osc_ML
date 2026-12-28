@@ -172,10 +172,19 @@ def _read_bridge_output(folder: Path, source: Path, recovery: bool) -> NativeOsc
     parts = ()
     if names is not None:
         if (not isinstance(names, list) or not names or
-                any(not isinstance(name, str) or Path(name).name != name or
-                    Path(name).suffix.lower() != source.suffix.lower() for name in names)):
+                any(not isinstance(name, str) or Path(name).name != name for name in names)):
             raise OscillogramReadError('Invalid component list')
         parts = tuple(source.parent / name for name in names)
+        if kind == 'parma':
+            for i, part in enumerate(parts):
+                suffix = part.suffix.lower()
+                if (part.stem.casefold() != source.stem.casefold() or
+                        (i == 0 and suffix != '.do') or
+                        (i > 0 and (not re.fullmatch(r'\.d[0-9a-z]{2}', suffix)
+                                    or int(suffix[2:], 36) != i))):
+                    raise OscillogramReadError('Invalid PARMA component order')
+        elif any(part.suffix.lower() != source.suffix.lower() for part in parts):
+            raise OscillogramReadError('Invalid component list')
         if source not in parts or len(set(parts)) != len(parts) or any(
                 system_path(p).is_symlink() or not system_path(p).is_file() for p in parts):
             raise OscillogramReadError('Missing or ambiguous component')
@@ -222,6 +231,7 @@ def load_oscillogram(path: str | Path, *, wconfig: str | Path | None = None,
     Восстановление доступно только для НЕВА и РЭС-3 и сопровождается предупреждением.
     """
     source = _resolve_input(path)
+    requested = source
     kind = detect_format(source)
     if recover_incomplete and kind not in ('neva', 'res3'):
         raise ValueError('recover_incomplete is supported only for NEVA and RES-3')
@@ -261,6 +271,8 @@ def load_oscillogram(path: str | Path, *, wconfig: str | Path | None = None,
         if result.returncode:
             raise OscillogramReadError(f'{source.name}: {result.stderr.strip()}')
         record = _read_bridge_output(Path(temporary), source, recover_incomplete)
+        if kind == 'parma' and record.source_parts and requested not in record.source_parts:
+            raise OscillogramReadError('Requested PARMA part was not read')
         record.wconfig = config
         return record
 

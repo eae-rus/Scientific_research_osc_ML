@@ -25,6 +25,40 @@ def _require(ok, reason):
         raise ValueError(reason)
 
 
+def split_cff(raw: bytes) -> dict[str, bytes]:
+    """Extract private CFG/INF/HDR/DAT bytes from a four-section binary CFF.
+
+    This checks framing only. Parse CFG and inspect DAT separately before use.
+    Never scan binary samples for markers or normalize auxiliary text.
+    """
+    stream = BytesIO(raw)
+    parts = {}
+    previous = None
+    start = 0
+    for expected in (b"CFG", b"INF", b"HDR", b"DAT"):
+        while True:
+            offset = stream.tell()
+            line = stream.readline()
+            _require(line, "missing CFF section")
+            if line.lower().startswith(b"--- file type:"):
+                break
+            _require(previous is not None, "invalid CFF prefix")
+        marker = re.fullmatch(rb"--- file type: (CFG|INF|HDR|DAT)"
+                              rb"(?: (BINARY|BINARY32|FLOAT32): *([0-9]+))? ---\r?\n", line, re.I)
+        _require(marker and marker[1].upper() == expected, "invalid CFF section order or marker")
+        if previous is not None:
+            parts[previous] = raw[start:offset]
+        start = stream.tell()
+        previous = expected.decode("ascii")
+        if expected == b"DAT":
+            _require(marker[3] and int(marker[3]) == len(raw) - start, "invalid CFF DAT length")
+            parts["DAT"] = raw[start:]
+        else:
+            _require(marker[2] is None, "unexpected CFF section format")
+    _require(parts["CFG"] and parts["DAT"], "empty CFF recording")
+    return parts
+
+
 def _number(value):
     _require(re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", value),
              "invalid numeric field")
@@ -62,8 +96,10 @@ class Configuration:
     multiplier: float
 
 
-def parse_cfg(raw, encoding="utf-8-sig"):
+def parse_cfg(raw, encoding="utf-8-sig", *, cff=False):
     lines = tuple(raw.decode(encoding).splitlines(keepends=True))
+    if cff and lines and lines[-1] in ("\n", "\r\n"):
+        lines = lines[:-1]
 
     def fields(index):
         _require(index < len(lines), "truncated CFG")
@@ -107,6 +143,8 @@ def parse_cfg(raw, encoding="utf-8-sig"):
     trigger, other = _timestamp(lines[cursor+1], revision)
     _require(precision == other, "mixed clock precision")
     kind = lines[cursor+2].strip()
+    if cff:
+        kind = kind.upper()
     _require(kind in ("BINARY", "BINARY32", "FLOAT32", "ASCII"), "unsupported DAT")
     multiplier = 1 if revision == "1991" else _number(lines[cursor+3].strip())
     _require(multiplier > 0, "invalid multiplier")

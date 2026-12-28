@@ -81,8 +81,41 @@ def corpus():
     return path
 
 
+def test_parma_delta_tail_and_missing_part(tmp_path):
+    if not os.environ.get('OSC_FORMATS_BRIDGE'):
+        pytest.skip('Set OSC_FORMATS_BRIDGE to run the PARMA decoder')
+    # Two channels, 36 initial samples and two delta windows. The final
+    # partial windows use 3 and 2 bits per sample respectively.
+    file = bytearray(261)
+    file[:3] = b'040'
+    struct.pack_into('<H', file, 259, len(file))
+    for bits in (3, 2):
+        header = bytearray(118)
+        header[2:4] = b'IA'
+        struct.pack_into('<f', header, 80, 1800)
+        struct.pack_into('<fff', header, 86, 1, 1, 1)
+        struct.pack_into('<H', header, 110, 3)
+        payload = struct.pack('<ih36hB', 192, 36, *([100] * 36), (bits - 1) * 17)
+        payload += bytes((36 * bits + 7) // 8)
+        payload += sum(1 << (bits * i) for i in range(24)).to_bytes(4 * bits, 'little')
+        struct.pack_into('<II', header, 68, len(header), len(payload))
+        file.extend(header + payload)
+    main = tmp_path / 'sample.DO'
+    main.write_bytes(file)
+    part = tmp_path / 'sample.D01'
+    part.write_bytes(file)
+    rec = load_oscillogram(part)
+    assert rec.source_parts == (main, part)
+    for channel in rec.analog:
+        np.testing.assert_allclose(channel, ([100] * 72 + [99] * 23) * 2, rtol=1e-12)
+    part.rename(tmp_path / 'sample.D02')
+    with pytest.raises(OscillogramReadError, match='Incomplete PARMA'):
+        load_oscillogram(main)
+
+
 @pytest.mark.parametrize('case', [
-    'parma-17204f0f27', 'ekra-dfr-226626dd23', 'bresler-a504a36c6a',
+    'parma-17204f0f27', 'parma-1891ec332c', 'parma-af82304767',
+    'ekra-dfr-226626dd23', 'bresler-a504a36c6a',
     'ekra-ndr-065c8f74bb', 'res3-451ad72380', 'blackbox-bd42857269', 'bresler-88c203fefe',
 ])
 def test_frozen_vendor_samples(corpus, case):
@@ -90,6 +123,7 @@ def test_frozen_vendor_samples(corpus, case):
     source = next(iter_oscillograms(folder / 'Input'))
     native = load_oscillogram(source)
     analog, digital, time, samples, status = vendor_reference(folder, native.format)
+    assert np.isfinite(samples).all(), "Non-finite vendor samples require separate investigation"
     assert native.total_samples == len(time)
     assert native.analog_channel_ids == [row[1] for row in analog]
     assert native.status_channel_ids == [row[1] for row in digital]

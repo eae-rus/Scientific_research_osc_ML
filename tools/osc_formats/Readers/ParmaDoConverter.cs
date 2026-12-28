@@ -99,10 +99,11 @@ namespace OscFormats.Native
     /// </summary>
 
 
-    public static OscillogramData Read(string sourceFilePath)
+    public static OscillogramData Read(string sourceFilePath, out string[] sourceParts)
     {
       var record = new ParmaRecord();
       record.Read(sourceFilePath);
+      sourceParts = record.Parts.ToArray();
       return CreateRecord(record);
     }
 
@@ -118,6 +119,7 @@ namespace OscFormats.Native
       public readonly List<double> Timeline = new List<double>();
       public readonly List<AnalogData> Analogs = new List<AnalogData>();
       public readonly List<DiscreteData> Discretes = new List<DiscreteData>();
+      public readonly List<string> Parts = new List<string>();
 
       private static int U16(byte[] data, int pos) { return BitConverter.ToUInt16(data, pos); }
       private static int I16(byte[] data, int pos) { return BitConverter.ToInt16(data, pos); }
@@ -135,12 +137,16 @@ namespace OscFormats.Native
 
         string baseDirectory = Path.GetDirectoryName(sourceFilePath);
         string stem = Path.GetFileNameWithoutExtension(sourceFilePath);
+        var siblings = Directory.EnumerateFiles(baseDirectory)
+          .Where(p => string.Equals(Path.GetFileNameWithoutExtension(p), stem, StringComparison.OrdinalIgnoreCase))
+          .ToLookup(Path.GetExtension, StringComparer.OrdinalIgnoreCase);
 
         string partPath = sourceFilePath;
         bool longOscil = false;
 
         while (partPath != null)
         {
+          Parts.Add(Path.GetFileName(partPath));
           // Индексы каналов сбрасываются на каждой части (codecs.readDO: tmpAnalogs = 0),
           // данные продолжения дописываются в уже существующие каналы.
           int analogIndex = 0, discreteIndex = 0;
@@ -301,8 +307,8 @@ namespace OscFormats.Native
 
           // --- codecs.doEnding: поиск продолжения имя.d01, .d02 ... ---
           string nextExtension = NextPartExtension(mCurrentExtension);
-          string candidate = Path.Combine(baseDirectory, stem + "." + nextExtension);
-          if (File.Exists(candidate))
+          string candidate = siblings["." + nextExtension].SingleOrDefault();
+          if (candidate != null)
           {
             longOscil = true;
             mPreviousPartsUs += partLengthUs;
@@ -311,6 +317,9 @@ namespace OscFormats.Native
           }
           else
           {
+            if (siblings.Any(group => Regex.IsMatch(group.Key, @"^\.[dD]0[1-9]$") &&
+                !Parts.Contains(Path.GetFileName(group.First()), StringComparer.OrdinalIgnoreCase)))
+              throw new InvalidDataException("Incomplete PARMA series: missing ." + nextExtension);
             partPath = null;
           }
         }
@@ -400,7 +409,7 @@ namespace OscFormats.Native
               {
                 if (dataPos < packedEnd)
                 {
-                  while (remaining >= 8)
+                  while (remaining >= 8 && dataPos < dataEnd)
                   {
                     int shift = 32 - remaining;
                     remaining -= 8;
@@ -408,6 +417,8 @@ namespace OscFormats.Native
                     dataPos++;
                   }
                 }
+                if (32 - remaining < bits)
+                  throw new InvalidDataException("Incomplete PARMA delta");
                 uint delta = queue & mask;
                 double baseValue = SampleAt(channel, h - window);
                 WriteSample(channel, h, delta >= (uint)threshold
@@ -419,7 +430,10 @@ namespace OscFormats.Native
                 {
                   WriteTimelineZero(h);
                 }
-                if (dataPos >= dataEnd)
+                // Последний байт уже прочитан, но очередь ещё содержит полные
+                // приращения. Дочитываем их до границы, заданной первым каналом.
+                if (dataPos >= dataEnd && (fillsTimeline || nibbleIndex != 3 ||
+                    h + 1 >= Timeline.Count || 32 - remaining < bits))
                 {
                   break;
                 }
@@ -428,6 +442,8 @@ namespace OscFormats.Native
             }
           }
 
+          if (channel.Samples.Count < Timeline.Count - HeadLength)
+            throw new InvalidDataException("Incomplete PARMA analog channel");
           // Финальный проход: масштабирование отсчётов и выравнивание шкалы времени
           for (h = currentNum; h < Timeline.Count; h++)
           {

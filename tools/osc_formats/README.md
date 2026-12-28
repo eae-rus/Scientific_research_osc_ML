@@ -15,6 +15,10 @@ dotnet publish tools/osc_formats/OscFormats.csproj -c Release -o build/osc_forma
 APScilloscope с HEAD `4aad55c3f746c67d3b002c794f9e21e2d4b30086` (02.10.2026).
 В П5 отдельно обновлены BreslerReader.cs и BreslerFpReader.cs из соседнего APScilloscope.
 SHA-256 исходных файлов до адаптации сохранены в `Readers/upstream-sha256.json`.
+Локальная адаптация ПАРМА в v6 возвращает имена прочитанных частей, обнаруживает
+пропуск промежуточного продолжения D01–D09 и использует полные приращения из
+последнего байта буфера до границы времени первого канала. При повторном
+импорте проверить эти отличия тестом `test_parma_delta_tail_and_missing_part`.
 Исходный проект: https://github.com/aps-m/APScilloscope . Его лицензионный текст
 сохранён отдельно в `UPSTREAM-LICENSE.txt`; импортированные исходники не
 перелицензируются лицензией Python-кода этого проекта.

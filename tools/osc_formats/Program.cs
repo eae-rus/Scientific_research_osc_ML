@@ -24,7 +24,7 @@ internal static class Program
             int expectedSamples = 0;
             OscillogramData record = args[0] switch
             {
-                "parma" => ParmaDoConverter.Read(source),
+                "parma" => ParmaDoConverter.Read(source, out sourceParts),
                 "ekra-dfr" => EkraDfrReader.Read(source, out sourceParts),
                 "ekra-ndr" => EkraNdrReader.Read(source, out sourceParts, out expectedSamples, args.Length == 5 ? args[4] : throw new ArgumentException("WConfig required")),
                 "bresler" => BreslerReader.Read(source),
