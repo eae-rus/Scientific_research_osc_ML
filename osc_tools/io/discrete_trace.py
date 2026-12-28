@@ -7,6 +7,8 @@ from io import BytesIO
 
 import numpy as np
 
+from .analog_trace import single_rate_fields
+
 
 @dataclass
 class Record:
@@ -14,12 +16,12 @@ class Record:
     samples: np.ndarray
     ticks: np.ndarray
     bits: np.ndarray
-    rate: int
+    rate: int | float
     encoding: str
     representation: str
 
 
-def decode(cfg: bytes, dat: bytes, encoding: str) -> Record:
+def decode(cfg: bytes, dat: bytes, encoding: str, *, ekra_ndr=False) -> Record:
     """Decode only the time and digital fields of the tested microsecond profiles."""
     lines = cfg.decode(encoding).splitlines()
     total, analog, digital = (v.strip() for v in lines[1].split(","))
@@ -31,7 +33,11 @@ def decode(cfg: bytes, dat: bytes, encoding: str) -> Record:
         raise ValueError("unsupported channel layout")
     if int(lines[offset + 1]) != 1 or float(lines[offset + 6]) != 1:
         raise ValueError("expected one rate and TIMEMULT=1")
-    rate, count = map(int, lines[offset + 2].split(","))
+    frequency, end = single_rate_fields(lines[offset + 2], ekra_ndr=ekra_ndr)
+    rate = float(frequency) if ekra_ndr else int(frequency)
+    count = int(end)
+    if not np.isfinite(rate):
+        raise ValueError("invalid frequency")
     if min(rate, count) <= 0 or "." in lines[offset + 3] and len(lines[offset + 3].split(".")[-1].strip()) > 6:
         raise ValueError("unsupported clock")
     labels = [line.split(",") for line in lines[2 + a:offset]]
@@ -40,7 +46,7 @@ def decode(cfg: bytes, dat: bytes, encoding: str) -> Record:
     names = [fields[1] for fields in labels]  # Leading spaces belong to legacy dictionary keys.
     kind = lines[offset + 5].strip()
     if kind == "ASCII":
-        values = np.loadtxt(BytesIO(dat), delimiter=",", ndmin=2, comments=None)
+        values = np.loadtxt(BytesIO(dat.removesuffix(b"\x1a")), delimiter=",", ndmin=2, comments=None)
         if values.shape != (count, 2 + a + d) or not np.isin(values[:, 2+a:], [0, 1]).all():
             raise ValueError("invalid ASCII samples")
         time = values[:, :2]
@@ -48,7 +54,7 @@ def decode(cfg: bytes, dat: bytes, encoding: str) -> Record:
             raise ValueError("invalid ASCII time fields")
         bits = values[:, 2+a:].astype(np.uint8)
     else:
-        data_type = {"BINARY": "<i2", "FLOAT32": "<f4"}.get(kind)
+        data_type = {"BINARY": "<i2", "BINARY32": "<i4", "FLOAT32": "<f4"}.get(kind)
         if not data_type:
             raise ValueError("unsupported DAT format")
         layout = np.dtype([("clock", "<u4", (2,)), ("analog", data_type, (a,)),
@@ -60,6 +66,33 @@ def decode(cfg: bytes, dat: bytes, encoding: str) -> Record:
         bits = np.unpackbits(records["digital"], axis=1, bitorder="little")
     return Record(names, time[:, 0].astype(np.int64), time[:, 1].astype(np.int64),
                   bits, rate, encoding, kind)
+
+
+def compare_digital_positions(before: Record, after: Record, positions):
+    """Compare by sample number using a known one-based CFG map, never by signal similarity.
+
+    Each destination position points to a source channel or None for an added
+    position. Packed padding beyond the declared channel count is ignored.
+    """
+    positions = list(positions)
+    used = [p for p in positions if p is not None]
+    if (len(positions) != len(after.names) or len(set(used)) != len(used)
+            or any(not isinstance(p, int) or not 1 <= p <= len(before.names) for p in used)):
+        raise ValueError("invalid digital position map")
+    if (before.rate != after.rate or not np.array_equal(before.samples, after.samples)
+            or not np.array_equal(before.samples, np.arange(1, len(before.samples) + 1))):
+        raise ValueError("incompatible sample numbers or rates")
+    rows = []
+    for j, p in enumerate(positions):
+        target = after.bits[:, j]
+        row = dict(source=p, target=j+1, ones=int(np.count_nonzero(target)))
+        if p is not None:
+            source = before.bits[:, p-1]
+            row.update(same_name=before.names[p-1] == after.names[j],
+                       changed_samples=(np.flatnonzero(source != target) + 1).tolist(),
+                       changed_edges=(np.flatnonzero(transitions(source) != transitions(target)) + 2).tolist())
+        rows.append(row)
+    return dict(channels=rows, omitted=sorted(set(range(1, len(before.names)+1)) - set(used)))
 
 
 def marker_runs(record, position):

@@ -4,7 +4,24 @@ import struct
 import numpy as np
 import pytest
 
-from osc_tools.io.discrete_trace import Record, analyze, decode, marker_runs, projections
+from osc_tools.io.discrete_trace import Record, analyze, compare_digital_positions, decode, marker_runs, projections
+
+
+def test_position_map_distinguishes_unregistered_inputs_from_padding():
+    samples = np.arange(1, 4)
+    left = Record(["A", "B"], samples, samples, np.array([[1, 0], [1, 1], [1, 1]]), 50, "", "")
+    right = Record(["B", "C"], samples, samples, np.array([[0, 0, 1], [0, 0, 1], [1, 0, 1]]), 50, "", "")
+    result = compare_digital_positions(left, right, [2, None])
+    assert result["omitted"] == [1]
+    assert result["channels"][0]["changed_samples"] == [2]
+    assert result["channels"][0]["changed_edges"] == [2, 3]
+    assert result["channels"][1] == dict(source=None, target=2, ones=0)
+    for mapping in ([1, 1], [1], [1, 3]):
+        with pytest.raises(ValueError):
+            compare_digital_positions(left, right, mapping)
+    right.rate = 60
+    with pytest.raises(ValueError):
+        compare_digital_positions(left, right, [2, None])
 
 
 def test_confirmed_copy_extra_analog_and_wrong_bus():

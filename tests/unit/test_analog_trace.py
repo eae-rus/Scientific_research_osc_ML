@@ -3,7 +3,32 @@ import struct
 
 import pytest
 
-from osc_tools.io.analog_trace import analog_view, compare_analog, trace_analog_channels
+from osc_tools.io.analog_trace import analog_view, compare_analog, single_rate_fields, trace_analog_channels
+from osc_tools.io.discrete_trace import decode
+
+
+def test_ndr_decimal_comma_requires_explicit_profile():
+    with pytest.raises(ValueError):
+        single_rate_fields("599,640288,672")
+    assert single_rate_fields("599,640288,672", ekra_ndr=True) == ("599.640288", "672")
+    for line in ("599,64028,672", "599,64x288,672", "599,640288,672,1"):
+        with pytest.raises(ValueError):
+            single_rate_fields(line, ekra_ndr=True)
+
+
+def test_historical_ascii_eof_and_signed_binary32():
+    cfg = (b"DEMO,REC,1999\n2,1A,1D\n1,I,A,,A,2,1,0,-100000,100000,1,1,S\n"
+           b"1,aux,,,0\n50\n1\n1000,2\n01/01/2000,00:00:00.000000\n"
+           b"01/01/2000,00:00:00.001000\nASCII\n1\n")
+    ascii_dat = b"1,0,-40000,1\r\n2,1000,70000,0\r\n\x1a"
+    binary_dat = struct.pack("<IIiHIIiH", 1, 0, -40000, 1, 2, 1000, 70000, 0)
+    for header, data in [(cfg, ascii_dat), (cfg.replace(b"ASCII", b"BINARY32"), binary_dat)]:
+        assert analog_view(header, data)[4][:, 0].tolist() == [-79999, 140001]
+        assert decode(header, data, "ascii").bits[:, 0].tolist() == [1, 0]
+    with pytest.raises(ValueError):
+        analog_view(cfg, ascii_dat + b"\x1a")
+    with pytest.raises(ValueError):
+        decode(cfg, ascii_dat + b"\x1a", "ascii")
 
 
 def test_zero_sections_is_diagnostic_only_and_preserves_recorded_clock():

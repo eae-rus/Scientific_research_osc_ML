@@ -119,6 +119,26 @@ def test_frozen_vendor_samples(corpus, case):
                                    rtol=3e-6, atol=abs(float(ref[5])) * 1.1 + 1e-6)
 
 
+def test_ndr_historical_views_against_vendor(corpus):
+    from osc_tools.io.analog_trace import analog_view
+    from osc_tools.io.discrete_trace import decode
+
+    folders = sorted(corpus.glob("ekra-ndr-*"))
+    assert len(folders) >= 7
+    for folder in folders:
+        with zipfile.ZipFile(folder / 'Reference.zip') as archive:
+            pair = {Path(k).suffix.lower(): archive.read(k) for k in archive.namelist()}
+        cfg, dat = pair[".cfg"], pair[".dat"]
+        _, _, time, values, status = vendor_reference(folder, "ekra-ndr")
+        encoding, _, header, clock, scaled = analog_view(cfg, dat, ekra_ndr=True)
+        record = decode(cfg, dat, encoding, ekra_ndr=True)
+        assert record.rate == header[1]
+        np.testing.assert_array_equal(np.arange(len(time)) / record.rate, time)
+        np.testing.assert_array_equal(record.ticks, clock[:, 1])
+        np.testing.assert_array_equal(scaled.T, values)
+        np.testing.assert_array_equal(record.bits[:, :len(record.names)].T, status)
+
+
 @pytest.mark.parametrize('case,count', [
     ('ekra-dfr-226626dd23', 2), ('ekra-dfr-294cd77cd6', 9), ('ekra-dfr-9566150fe5', 3),
 ])

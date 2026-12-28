@@ -17,7 +17,19 @@ def _stamp(text):
     raise ValueError("unsupported clock notation")
 
 
-def analog_view(cfg, dat, *, inspect_zero_rates=False):
+def single_rate_fields(line, *, ekra_ndr=False):
+    """Read a single rate row, allowing Etc.exe decimal commas only by request."""
+    parts = line.split(",")
+    if ekra_ndr and len(parts) == 3:
+        whole, fraction, count = parts
+        if len(fraction) != 6 or not all(s.isascii() and s.isdigit() for s in parts):
+            raise ValueError("ambiguous NDR rate")
+        return whole + "." + fraction, count
+    rate, count = parts
+    return rate, count
+
+
+def analog_view(cfg, dat, *, inspect_zero_rates=False, ekra_ndr=False):
     for encoding in ("utf-8-sig", "cp1251", "cp866"):
         try:
             lines = cfg.decode(encoding).splitlines()
@@ -34,7 +46,7 @@ def analog_view(cfg, dat, *, inspect_zero_rates=False):
     channels = [line.split(",") for line in lines[2:2+a]]
     if any(len(row) not in (10, 13) for row in channels):
         raise ValueError("ambiguous analog fields")
-    rate, count = lines[offset + 2].split(",")
+    rate, count = single_rate_fields(lines[offset + 2], ekra_ndr=ekra_ndr)
     fmt = lines[offset + 5].strip()
     multiplier = float(lines[offset + 6]) if len(lines) > offset + 6 else 1
     if sections == 0 and (fmt != "BINARY" or multiplier != 1 or not rate.strip().isdigit()
@@ -42,10 +54,10 @@ def analog_view(cfg, dat, *, inspect_zero_rates=False):
         raise ValueError("unsupported zero-rate profile")
     if fmt == "ASCII":
         # Read only sample index, time and analog columns.
-        data = np.loadtxt(BytesIO(dat), delimiter=",", usecols=range(a+2), ndmin=2, comments=None)
+        data = np.loadtxt(BytesIO(dat.removesuffix(b"\x1a")), delimiter=",", usecols=range(a+2), ndmin=2, comments=None)
         clock, values = data[:, :2], data[:, 2:]
     else:
-        storage = {"BINARY": "<i2", "FLOAT32": "<f4"}[fmt]
+        storage = {"BINARY": "<i2", "BINARY32": "<i4", "FLOAT32": "<f4"}[fmt]
         layout = np.dtype([("clock", "<u4", (2,)), ("analog", storage, (a,)),
                            ("skip", "V" + str(2 * ((d+15)//16)))])
         data = np.frombuffer(dat, layout)

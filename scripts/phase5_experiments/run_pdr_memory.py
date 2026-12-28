@@ -752,11 +752,11 @@ def run_manual():
     """Настройки ручного запуска через F5."""
     # Режимы: smoke — короткая проверка, train — обучение выбранного варианта.
     # validation — экспертные записи, rtds — обе секции, gallery — повторный экспорт.
+    ACTION = "rtds"
     # stable — обучение со штрафом за переключения, control — без штрафа.
     EXPERIMENT = "stable"  # frozen — этап 3, joint — прежнее совместное обучение
     CHECKPOINT = "latest"  # Только для validation/rtds после обучения.
-    ACTION = "train"
-    RESUME = True  # True — продолжить с latest.pt после прерывания.
+    RESUME = False  # True — продолжить с latest.pt после прерывания.
     EPOCHS = 100  # Целевая эпоха с учётом уже пройденных.
     BATCH_SIZE = 32  # Число осциллограмм в пакете.
     LEARNING_RATE = 1e-4
