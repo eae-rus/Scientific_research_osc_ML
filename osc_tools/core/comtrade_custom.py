@@ -1024,6 +1024,25 @@ class Comtrade:
         lines.append(format_line.format(self.ft))
         return "\n".join(lines)
 
+    def dataframe_channel_map(self):
+        """Map (A/D, one-based position) to a unique column without changing CFG names."""
+        reserved = set(self.analog_channel_ids) | set(self.status_channel_ids)
+        used = {'Time'}
+        columns = {}
+        for kind, names in (('A', self.analog_channel_ids), ('D', self.status_channel_ids)):
+            for i, name in enumerate(names):
+                column = name
+                if column in used:
+                    base = f"{name}_{i}" if kind == 'A' else f"{name}_status_{i}"
+                    column = base
+                    suffix = 1
+                    while column in used or column in reserved:
+                        column = f"{base}_{suffix}"
+                        suffix += 1
+                columns[kind, i + 1] = column
+                used.add(column)
+        return columns
+
     def to_dataframe(self):
         """
         Преобразует загруженные данные осциллограммы в Polars DataFrame.
@@ -1038,24 +1057,9 @@ class Comtrade:
         # Создаем словарь для будущего DataFrame
         data = {'Time': self.time}
 
-        # Добавляем аналоговые каналы
-        for i, channel_name in enumerate(self.analog_channel_ids):
-            # Проверяем, чтобы не было дубликатов имен столбцов
-            if channel_name in data:
-                # Если имя уже есть, добавляем суффикс
-                unique_name = f"{channel_name}_{i}"
-                data[unique_name] = self.analog[i]
-            else:
-                data[channel_name] = self.analog[i]
-
-        # Добавляем дискретные каналы
-        for i, channel_name in enumerate(self.status_channel_ids):
-             # Проверяем, чтобы не было дубликатов имен столбцов
-            if channel_name in data:
-                unique_name = f"{channel_name}_status_{i}"
-                data[unique_name] = self.status[i]
-            else:
-                data[channel_name] = self.status[i]
+        for (kind, position), column in self.dataframe_channel_map().items():
+            channels = self.analog if kind == 'A' else self.status
+            data[column] = channels[position - 1]
 
         return pl.DataFrame(data)
 

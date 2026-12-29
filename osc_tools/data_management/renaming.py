@@ -1,10 +1,73 @@
 import os
 import csv
 import re
+import warnings
 from collections import Counter
 from tqdm import tqdm
 
-from osc_tools.data_management.channel_phases import phase_field_from_name
+from osc_tools.data_management.channel_phases import phase_field_from_name, phase_from_name
+from osc_tools.data_management.voltage_review import (
+    LINE_PHASES, incomplete_voltages, ordered_input_voltages, voltage_name,
+)
+
+
+def audit_analog_templates(rows):
+    """Yield CSV record number and review flags. Never infer edits from flags."""
+    rows = list(rows)
+    counts = Counter(row["Key"] for row in rows)
+    equivalents = {}
+    letters = str.maketrans("АВС", "ABC")
+    for row in rows:
+        key = row["Key"].upper().translate(letters).replace(" ", "")
+        equivalents.setdefault(key, set()).add(row["universal_code"])
+    for number, row in enumerate(rows, 2):
+        key, code = row["Key"], row["universal_code"]
+        name, sep, field = key.partition(" | phase:")
+        flags = []
+        if not sep or not name or " " in name or " " in field:
+            flags.append("key_format")
+        if counts[key] > 1:
+            flags.append("duplicate_key")
+        if len(equivalents[key.upper().translate(letters).replace(" ", "")]) > 1:
+            flags.append("similar_keys")
+        if code in ("-", "?"):
+            yield number, flags
+            continue
+        phase = phase_from_name(code)
+        parts = [s.strip() for s in code.split("|")]
+        if len(parts) != 3 or not phase:
+            flags.append("code_format")
+        else:
+            given = field.upper().translate(letters)
+            if given in ("A", "B", "C", "N", *LINE_PHASES) and given != phase:
+                flags.append("phase_field")
+            explicit = re.search(r"(?:UL(12|23|31)|L([123])-N|3U0)$", name, re.I)
+            if explicit:
+                expected = {"12": "AB", "23": "BC", "31": "CA", "1": "A",
+                            "2": "B", "3": "C", None: "N"}[explicit[1] or explicit[2]]
+                if phase != expected:
+                    flags.append("explicit_voltage")
+            if (re.match(r"^[UI](?:[ABCАВС0]|вв|\d)", name, re.I)
+                    and name[0].upper() != parts[0].removesuffix("_raw")):
+                flags.append("quantity")
+            location = re.search(r"(?:вв|сш)(\d+)$", name, re.I)
+            if location and not re.search(r"\.в\d+\.СШ", name, re.I) and parts[1].rsplit("-", 1)[-1] != location[1]:
+                flags.append("section")
+            if phase in ("BA", "CB", "AC"):
+                flags.append("line_order")
+        yield number, flags
+
+
+def _warn_voltage_groups(names, path):
+    names = [name.strip() for name in names]
+    for name, count in Counter(names).items():
+        if count > 1 and name.startswith("U") and phase_from_name(name) in LINE_PHASES:
+            warnings.warn(f"{path}: проверьте повтор линейного напряжения {name}",
+                          UserWarning, stacklevel=3)
+    issues = incomplete_voltages(names)
+    if issues:
+        warnings.warn(f"{path}: проверьте фазные напряжения {issues}",
+                      UserWarning, stacklevel=3)
 
 # Этот файл будет содержать функции для работы с именами сигналов в файлах осциллограмм,
 # включая поиск, переименование и разрешение конфликтов.
@@ -122,11 +185,14 @@ def rename_analog_signals(source_dir: str, csv_dir: str, encoding: str = 'utf8',
         None
     """
     code_map = {}
+    review_keys = set()
     with open(csv_dir, mode='r', encoding=encoding) as file:
         reader = csv.DictReader(file, delimiter=delimiter)
         for row in reader:
             key = row['Key']
             universal_code = row['universal_code']
+            if universal_code == "?":
+                review_keys.add(key)
             is_name_determined = universal_code != '-' and universal_code != '?'
             if is_name_determined:
                 code_map[key] = universal_code
@@ -146,18 +212,31 @@ def rename_analog_signals(source_dir: str, csv_dir: str, encoding: str = 'utf8',
                         if len(lines) >= 2:
                             count_all_signals_str, count_analog_signals_str, count_digital_signals_str = lines[1].split(',')
                             count_analog_signals = int(count_analog_signals_str[:-1])
+                            source = [line.split(',')[1:5] for line in lines[2:2 + count_analog_signals]]
+                            ordered = ordered_input_voltages(source) if all(len(row) == 4 for row in source) else {}
                             for i in range(count_analog_signals):
                                 analog_signal = lines[2 + i].split(',') # получение аналогового сигнала
                                 # TODO: добавить единую функцию для генерации комбинированного имени сигнала
                                 name, phase = analog_signal[1], analog_signal[2] # получаем имя, фазу и единицу измерения
                                 name, phase = name.replace(' ', ''), phase.replace(' ', ''),
                                 signal_name = name + ' | phase:' + phase # создание комбинированного имени сигнала
-                                if signal_name in code_map:
-                                    analog_signal[1] = code_map[signal_name]
+                                code = code_map.get(signal_name)
+                                if i + 1 in ordered and (signal_name in review_keys or code in (
+                                    "U | CableLine-1 | phase: B", "U | CableLine-1 | phase: C",
+                                    "U | BusBar-1 | phase: A", "U | BusBar-1 | phase: B",
+                                    "U | BusBar-1 | phase: AB", "U | BusBar-1 | phase: BC",
+                                )):
+                                    code = ordered[i + 1]
+                                if code:
+                                    analog_signal[1] = voltage_name(code)
                                     analog_signal[2] = phase_field_from_name(
                                         analog_signal[1], analog_signal[2]
                                     )
                                     lines[2 + i] = ','.join(analog_signal)
+                            _warn_voltage_groups(
+                                (line.split(',')[1] for line in lines[2:2 + count_analog_signals]),
+                                file_path,
+                            )
 
                     with open(file_path, 'w', encoding='utf-8') as file_content:
                         file_content.writelines(lines)
@@ -489,6 +568,8 @@ def _rename_duplicate_analog_signals_in_lines(cfg_lines: list[str], file_path_fo
         if parsed_components and parsed_components['section'].isdigit():
             current_used_section_numbers.add(int(parsed_components['section']))
 
+    _warn_voltage_groups((item["name"] for item in analog_signals_data), file_path_for_log)
+
     signals_by_name = {}
     for data in analog_signals_data:
         if not data['parsed']:
@@ -500,6 +581,9 @@ def _rename_duplicate_analog_signals_in_lines(cfg_lines: list[str], file_path_fo
 
     for name, instances in signals_by_name.items():
         if len(instances) > 1:
+            if incomplete_voltages([name]) or (name.startswith("U") and phase_from_name(name) in LINE_PHASES):
+                # A duplicate phase may be a line voltage. Do not invent a bus.
+                continue
             instances.sort(key=lambda x: x['line_index'])
 
             # Сохраняем информацию о первом (оставляемом) экземпляре

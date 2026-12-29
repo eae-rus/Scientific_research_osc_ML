@@ -12,7 +12,26 @@ from pathlib import Path
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from osc_tools.preprocessing.filtering import sliding_window_fft
+from osc_tools.preprocessing.filtering import EmptyOscFilter, sliding_window_fft
+
+
+def test_filter_keeps_time_and_each_analog_position(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    import polars as pl
+
+    names = ['X', 'X_dup1', 'X', 'Time', 'time']
+    rec = SimpleNamespace(analog_channel_ids=names,
+                          cfg=SimpleNamespace(frequency=50, sample_rates=[[1000, 2]]))
+    raw = pl.DataFrame({'Time': [0, 1], 'X': [2, 3], 'X_dup1': [4, 5],
+                        'X_2': [6, 7], 'Time_3': [8, 9], 'time': [10, 11], 'trip': [0, 0]})
+    filt = EmptyOscFilter(str(tmp_path), str(tmp_path / 'output.csv'), {})
+    monkeypatch.setattr(filt, '_find_osc_files', lambda: ['sample.cfg'])
+    monkeypatch.setattr(filt.readComtrade, 'read_comtrade', lambda _: (rec, raw))
+    seen = []
+    monkeypatch.setattr(filt, 'is_oscillogram_not_empty', lambda df, _: seen.append(df))
+    filt.run_filter()
+    assert seen[0].columns == ['Time', 'X', 'X_dup1', 'X_dup2', 'Time_dup1', 'time']
+    assert seen[0].rows() == raw.drop('trip').rows()
 
 
 def is_complex_nan(val):

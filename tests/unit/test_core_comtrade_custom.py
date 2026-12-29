@@ -224,6 +224,28 @@ ASCII
         assert reader.time[0] == pytest.approx(0.0)
         assert reader.time[1] == pytest.approx(0.000625)
 
+    def test_column_map_keeps_positions_and_reserved_names(self):
+        obj = Comtrade()
+        obj._analog_channel_ids = ['X', 'X_2', 'X', 'Time', 'X_2_1']
+        obj._status_channel_ids = ['X', 'X_status_0', 'Time']
+        obj._time_values = [0., 1.]
+        obj._analog_values = [[i, i + 10] for i in range(5)]
+        obj._status_values = [[0, 1], [1, 0], [1, 1]]
+        obj._total_samples = 2
+        mapping = obj.dataframe_channel_map()
+        df = obj.to_dataframe()
+        assert df.columns == ['Time', *mapping.values()]
+        assert df.width == 9 and mapping['A', 2] == 'X_2'
+        assert mapping['D', 2] == 'X_status_0'
+        for (kind, index), name in mapping.items():
+            values = obj.analog if kind == 'A' else obj.status
+            assert df[name].to_list() == values[index - 1]
+        restored = pl.read_csv(io.StringIO(df.write_csv()))
+        assert restored.to_dict(as_series=False) == df.to_dict(as_series=False)
+        obj._analog_channel_ids = df.columns[1:6]
+        obj._status_channel_ids = df.columns[6:]
+        assert obj.dataframe_channel_map() == mapping
+
     def test_comtrade_to_dataframe(self):
         """Тест преобразования в DataFrame."""
         obj = Comtrade()

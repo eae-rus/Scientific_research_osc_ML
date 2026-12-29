@@ -359,16 +359,13 @@ class EmptyOscFilter:
                 original_analog_ids_from_rec = list(raw_date.analog_channel_ids) # Исходные ID из записи COMTRADE
                 num_expected_analog_channels = len(original_analog_ids_from_rec)
 
-                time_col_name = 'time' # Стандартное имя для столбца времени
-                has_time_column_in_raw = time_col_name in osc_df_raw.columns
+                # ReadComtrade returns Time first. A later channel called time is a signal.
+                time_col_name = osc_df_raw.columns[0]
+                has_time_column_in_raw = time_col_name in ('Time', 'time')
                 
                 # Определяем индекс первого аналогового столбца в osc_df_raw
                 # Предполагаем, что аналоговые каналы идут подряд после столбца 'time' (если он есть)
-                first_analog_col_idx_in_raw_df = 0
-                if has_time_column_in_raw:
-                    # Найдем позицию столбца 'time'. Следующий за ним - первый аналоговый.
-                    time_col_position = osc_df_raw.columns.index(time_col_name)
-                    first_analog_col_idx_in_raw_df = time_col_position + 1
+                first_analog_col_idx_in_raw_df = int(has_time_column_in_raw)
                 
                 # Проверка, достаточно ли столбцов в osc_df_raw для всех ожидаемых аналоговых каналов
                 if first_analog_col_idx_in_raw_df + num_expected_analog_channels > len(osc_df_raw.columns):
@@ -380,7 +377,8 @@ class EmptyOscFilter:
                     continue
                 
                 # Генерируем целевые уникальные имена для аналоговых каналов в нашем итоговом osc_df
-                target_unique_analog_names = self._make_unique_column_names(original_analog_ids_from_rec)
+                target_unique_analog_names = self._make_unique_column_names(
+                    original_analog_ids_from_rec, time_col_name if has_time_column_in_raw else None)
 
                 # Создаем новый DataFrame osc_df с корректными данными и уникальными именами
                 data_for_final_osc_df = {}
@@ -500,13 +498,14 @@ class EmptyOscFilter:
                 if self.verbose: print(f"    Начальный участок сигнала 'шумный/искаженный'.")
                 return False, None
 
-    def _make_unique_column_names(self, name_list: List[str]) -> List[str]:
+    def _make_unique_column_names(self, name_list: List[str], time_column=None) -> List[str]:
         """
         Генерирует список уникальных имен столбцов из исходного списка.
         К дубликатам добавляет суффикс _dupN.
         Например: ['A', 'B', 'A'] -> ['A', 'B', 'A_dup1']
         """
-        counts = {}
+        reserved = set(name_list)
+        counts = {} if time_column is None else {time_column: 0}
         new_names = []
         for name in name_list:
             if name not in counts:
@@ -514,6 +513,8 @@ class EmptyOscFilter:
                 new_names.append(name)
             else:
                 counts[name] += 1
+                while f"{name}_dup{counts[name]}" in reserved:
+                    counts[name] += 1
                 new_names.append(f"{name}_dup{counts[name]}")
         return new_names
 
