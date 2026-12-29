@@ -41,7 +41,7 @@ def export_copy(cfg, target, states):
     target.write_bytes(b"\r\n".join(lines) + b"\r\n")
 
 
-def plot(path, cfg, rec, section, y, base, pred, first):
+def plot(path, cfg, rec, section, y, base, pred, first, label="С памятью"):
     t = np.arange(len(y)) / rec.sample_rate_hz
     fig = Figure(figsize=(15, 7), layout="constrained")
     FigureCanvasAgg(fig)
@@ -73,7 +73,7 @@ def plot(path, cfg, rec, section, y, base, pred, first):
             ax.legend(loc="upper right", ncol=3, fontsize=8)
             ax.set_ylabel(label + ", " + group[0][4].strip())
     for ax, z, label in zip(
-        axes[2:], (y, base, pred), ("Эксперт", "H123-D24", "С памятью")
+        axes[2:], (y, base, pred), ("Эксперт", "H123-D24", label)
     ):
         k = 0 if label == "Эксперт" else first
         ax.step(t[k:], z[k:], where="post", lw=1.1, color="#124869")
@@ -99,6 +99,9 @@ def plot(path, cfg, rec, section, y, base, pred, first):
 
 
 def build_gallery(data, folder, records, rtds, comtrade):
+    plain = folder.parent.name.endswith("_plain_stable")
+    label = "Без памяти, штраф" if plain else "С памятью"
+    tag = "plain_stable" if plain else "memory"
     out = folder / "gallery"
     out.mkdir(parents=True, exist_ok=True)
     progress = ProgressReporter(f"Галерея {folder.name}", len(records), "зап.")
@@ -148,16 +151,16 @@ def build_gallery(data, folder, records, rtds, comtrade):
                     old[key + "direction"].astype(int),
                     -1,
                 )
-        plot(out / (name + ".png"), cfg, rec, section, y, base, pred, first)
+        plot(out / (name + ".png"), cfg, rec, section, y, base, pred, first, label)
         if comtrade and section != 1:
             if rtds:
                 with np.load(folder / (stem + "_S1.npz")) as z:
                     tracks = {
-                        "S1__H123_memory": z["prediction"],
-                        "S2__H123_memory": pred,
+                        f"S1__H123_{tag}": z["prediction"],
+                        f"S2__H123_{tag}": pred,
                     }
             else:
-                tracks = {"H123_base": base, "H123_memory": pred}
+                tracks = {"H123_base": base, f"H123_{tag}": pred}
             export_copy(cfg, out / (stem + ".cfg"), tracks)
         errors = [
             1000 * np.count_nonzero(z[first:] != y[first:]) / rec.sample_rate_hz
@@ -171,7 +174,7 @@ def build_gallery(data, folder, records, rtds, comtrade):
     with (out / "index.csv").open("w", encoding="utf-8-sig", newline="") as f:
         writer = csv.writer(f)
         writer.writerow(
-            ["record", "stem", "base_ms", "memory_ms", "base_returns", "memory_returns"]
+            ["record", "stem", "base_ms", f"{tag}_ms", "base_returns", f"{tag}_returns"]
         )
         writer.writerows(rows)
     links = []
@@ -184,7 +187,7 @@ def build_gallery(data, folder, records, rtds, comtrade):
         '<!doctype html><meta charset="utf-8"><style>body{font:16px system-ui;margin:3%}td,th{padding:5px 14px;text-align:right}tr:nth-child(even){background:#eef4fa}</style>'
         f"<title>РНМ {folder.name}</title><h1>РНМ · {folder.name}</h1>"
         "<p>Расхождения с экспертом после первого периода. Отрицательная разность означает сокращение времени ошибки. Возвраты короче 5 мс учитываются с 200 мс.</p>"
-        "<table><tr><th>Осциллограмма</th><th>Исходная, мс</th><th>С памятью, мс</th><th>Разность, мс</th><th>Возвраты исходной</th><th>С памятью</th></tr>"
+        f"<table><tr><th>Осциллограмма</th><th>Исходная, мс</th><th>{label}, мс</th><th>Разность, мс</th><th>Возвраты исходной</th><th>{label}</th></tr>"
         + "".join(links)
         + "</table>",
         encoding="utf8",

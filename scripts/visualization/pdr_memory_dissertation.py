@@ -25,7 +25,7 @@ def states(a):
     return np.where(a[1], a[0].astype(int), -1)
 
 
-def all_cases():
+def all_cases(expert_only=False):
     folder = out / "validation_100"
     recs = {}
     for path in (data / "pdr_engineering_review_phase/expert/full/records").glob(
@@ -44,6 +44,8 @@ def all_cases():
         yield src, name, recs[cfg.stem], rec.sample_rate_hz, y, dict(
             base=a, memory=b, off=c
         ), None
+    if expert_only:
+        return
     folder = out / "rtds_100"
     for cfg in sorted((data / "pdr_rtds_review_phase").glob("*.cfg")):
         lines = cfg.read_text("cp1251").splitlines()
@@ -173,7 +175,7 @@ def canvas(w, h):
     return fig
 
 
-def draw_case(src, name, f, y, preds):
+def draw_case(src, name, f, y, preds, *, comparison=False, samples=None, joint=False):
     rt = src == "rtds"
     if rt:
         stem, section = name.split("_S")
@@ -189,6 +191,13 @@ def draw_case(src, name, f, y, preds):
         )
         key = ""
         limits = (0.3, 1.45) if "294" in name else (0.2, 2.15)
+        if comparison:
+            if name == "open_ee_294":
+                limits = (0.3, 2.4)
+            elif name == "french_rte_8407":
+                limits = (0.3, 1.35)
+    if samples is not None:
+        limits = (1.19, 1.30)
     rec = read_comtrade_1999_ascii(cfg)
     a = states([rec.digital[key + "adaptive_pdr_mir__" + k] for k in ("FWD", "VALID")])
     cols = list(rec.analog)
@@ -200,9 +209,36 @@ def draw_case(src, name, f, y, preds):
         r[1].strip(): r
         for r in list(csv.reader(_read_text(cfg).splitlines()))[2 : 2 + len(rec.analog)]
     }
-    fig = canvas(9, 5.5)
+    tracks = [
+        ("Эксперт", y),
+        ("Адаптивный", a),
+        ("H123-D24", preds["base"]),
+        ("С памятью", preds["memory"]),
+    ]
+    if comparison:
+        tracks = [
+            tracks[0],
+            tracks[2],
+            ("Опыт 1", preds["memory"]),
+            ("Эпоха 9", preds["ep9"]),
+            ("Эпоха 50", preds["ep50"]),
+        ]
+    if "plain30" in preds:
+        tracks = [tracks[0], tracks[1], ("С памятью", preds["ep50"]),
+                  ("Эпоха 30", preds["plain30"]), ("Эпоха 100", preds["plain100"])]
+    if comparison:
+        tracks.insert(1, ("Адаптивный", a))
+    if joint:
+        tracks = [("Эталон", y), ("Адаптивный", a), ("H123-D24", preds["base"]),
+                  ("Память, 100", preds["memory"]), ("Память и штраф, 9", preds["ep9"]),
+                  ("Память и штраф, 50", preds["ep50"]), ("Штраф, 30", preds["plain30"]),
+                  ("Штраф, 100", preds["plain100"])]
+    fig = canvas(9, 8.4 if joint else 6.9 if comparison else 5.5)
     axes = fig.subplots(
-        6, 1, sharex=True, gridspec_kw=dict(height_ratios=[2, 2, 1, 1, 1, 1])
+        2 + len(tracks),
+        1,
+        sharex=True,
+        gridspec_kw=dict(height_ratios=[2, 2] + [1] * len(tracks)),
     )
     t = np.arange(len(y)) / f
     for i, ax in enumerate(axes):
@@ -222,8 +258,10 @@ def draw_case(src, name, f, y, preds):
                 )
             ax.set_ylabel(("Ток, А", "Напряжение, В")[i])
         else:
-            track = (y, a, preds["base"], preds["memory"])[i - 2]
+            label, track = tracks[i - 2]
             ax.step(t, track, where="post", color="#173956", lw=1.15)
+            if samples is not None and label == "Эпоха 100":
+                ax.scatter(t[samples], track[samples], color="#ae2812", s=25, zorder=6)
             edges = np.flatnonzero(np.diff(np.r_[0, track != y, 0])).reshape(-1, 2)
             ax.broken_barh(
                 [(l / f, (r - l) / f) for l, r in edges],
@@ -233,7 +271,7 @@ def draw_case(src, name, f, y, preds):
             )
             ax.set(yticks=[-1, 0, 1], yticklabels=["Н", "О", "П"], ylim=(-1.25, 1.25))
             ax.set_ylabel(
-                ("Эксперт", "Адаптивный", "H123-D24", "С памятью")[i - 2],
+                label,
                 rotation=0,
                 ha="right",
                 va="center",
@@ -245,7 +283,12 @@ def draw_case(src, name, f, y, preds):
                     ax.axvline(t[x + 1], ls="--", c="#6f7582", lw=0.85)
     axes[0].legend(ncol=3, loc="lower center", bbox_to_anchor=(0.5, 1), frameon=False)
     axes[-1].set(xlim=limits, xlabel="Время от начала записи, с")
-    fig.savefig(figs / ("memory_" + name + ".png"), dpi=200)
+    prefix = "stable_" if comparison else "memory_"
+    if "plain30" in preds:
+        prefix = "plain_"
+    if joint:
+        prefix = "joint_"
+    fig.savefig(figs / (prefix + name + ".png"), dpi=200)
     fig.clear()
 
 
