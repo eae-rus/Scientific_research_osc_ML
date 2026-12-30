@@ -1,6 +1,7 @@
 """Opt-in P8 checks. No inferred bus, P/S conversion or event linkage."""
 
 from collections import defaultdict
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from math import isfinite
 
@@ -85,8 +86,10 @@ class NominalIndex:
             else:
                 self.rows[key] = row
 
-    def normalize(self, channel, values, *, bus, quantity):
-        """Use one analog ledger entry before bus splitting. Return status and samples."""
+    def checked_divisor(
+        self, channel: Mapping, *, bus: int, quantity: str
+    ) -> tuple[str, float | None]:
+        """Resolve an analog ledger entry before shortening names. No P/S conversion."""
         if not channel.get("included", True):
             return "excluded", None
         if (
@@ -120,6 +123,15 @@ class NominalIndex:
         divisor = _divisor(row)
         if divisor is None:
             return "base", None
+        return "ok", divisor
+
+    def normalize(
+        self, channel: Mapping, values: Iterable, *, bus: int, quantity: str
+    ) -> tuple[str, list[float] | None]:
+        """Return normalized scalar samples or the reason for rejecting the channel."""
+        status, divisor = self.checked_divisor(channel, bus=bus, quantity=quantity)
+        if divisor is None:
+            return status, None
         result = []
         for value in values:
             try:

@@ -61,7 +61,9 @@ def example(root: Path, kinds: tuple[str, ...] = ("BB", "CL")) -> CheckedPrecomp
                     row[f"U{phase} {k}"] = 300.0 if k in kind else None
             rows.append(row)
     source = root / "input.csv"
-    pl.DataFrame(rows).sort("sample", maintain_order=True).write_csv(source)
+    pl.DataFrame(rows, infer_schema_length=None).sort(
+        "sample", maintain_order=True
+    ).write_csv(source)
     nominal = root / "norm.csv"
     nominal.write_text("\n".join(norm) + "\n", encoding="utf8")
     return CheckedPrecompute(
@@ -314,3 +316,171 @@ def test_first_complete_fft_window_and_bus(tmp_path: Path, bus: int) -> None:
     )
     assert "IA_h3_mag" in frame.columns and "IA_h3_angle" not in frame.columns
     assert frame.equals(run.load(tmp_path / "harmonics"))
+
+
+@pytest.mark.parametrize(
+    "column", ["sample", "__order", "ML_1_1", "Target_ML_1", "Target_Normal"]
+)
+def test_labels_and_keys_cannot_be_signals(tmp_path: Path, column: str) -> None:
+    run = example(tmp_path, ("BB",))
+    next(iter(run.groups.values())).signals["IA"] = Signal(column, 1, "S")
+    with pytest.raises(ValueError, match="reserved"):
+        run.build(tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("sample", [17, 18, 20, 21])
+def test_fft_rejects_disordered_or_missing_samples(tmp_path: Path, sample: int) -> None:
+    run = example(tmp_path, ("BB",))
+    frame = pl.read_csv(run.source)
+    frame.with_columns(
+        pl.when(pl.col("sample") == 19)
+        .then(sample)
+        .otherwise(pl.col("sample"))
+        .alias("sample")
+    ).write_csv(run.source)
+    with pytest.raises(ValueError, match="nonconsecutive"):
+        run.build(tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+def test_boolean_position_cannot_reuse_cached_integer_position(tmp_path: Path) -> None:
+    run = example(tmp_path, ("BB",))
+    run.build(tmp_path / "cache")
+    next(iter(run.groups.values())).signals["IA"] = Signal("IA", True, "S")
+    with pytest.raises(ValueError, match="position"):
+        run.load(tmp_path / "cache")
+
+
+def test_inspect_all_groups_without_fft_or_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import osc_tools.data_management.checked_precompute as module
+
+    run = example(tmp_path, ("BB", "CL", "BBCL", "none", "BB", "CL"))
+    names = list(run.groups)
+    df = pl.read_csv(run.source)
+    df.with_columns(
+        pl.when(pl.col("file_name") == names[4])
+        .then(float("nan"))
+        .otherwise(pl.col("UA BB"))
+        .alias("UA BB"),
+        pl.when(pl.col("file_name") == names[1])
+        .then(0.0)
+        .otherwise(pl.col("UN CL"))
+        .alias("UN CL"),
+    ).write_csv(run.source)
+    run.groups["extra_Bus 12"] = run.groups.pop(names[-1])
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        pytest.fail("no features in read-only inspection")
+
+    monkeypatch.setattr(module, "feature_frame", forbidden)
+    before = {p: p.read_bytes() for p in tmp_path.iterdir()}
+    report = run.inspect()
+    assert [r.file_name for r in report] == names + ["extra_Bus 12"]
+    assert all(r.error is None for r in report[:2])
+    assert report[1].coverage["BB"].nulls == 160
+    assert report[1].coverage["CL"].nonzero == 120
+    assert report[1].coverage["CL"].zeros == 40
+    assert report[2].error == "both BB and CL present, select one explicitly"
+    assert report[3].error == "no measured BB or CL"
+    assert report[4].coverage["BB"].nan == 40
+    assert report[4].error == "UA BB: NaN sample"
+    assert report[5].error == "missing group plan"
+    assert report[6].samples == 0 and report[6].error == "group absent from CSV"
+    assert {p: p.read_bytes() for p in tmp_path.iterdir()} == before
+
+
+def test_inspect_discontinuity_and_unavailable_diff(tmp_path: Path) -> None:
+    run = example(tmp_path, ("BB", "CL", "BB"))
+    first, second, third = run.groups
+    diff = "H1_Diff current"
+    run.groups[diff] = run.groups.pop(second)
+    df = pl.read_csv(run.source)
+    df.with_columns(
+        pl.col("file_name").replace({second: diff}),
+        pl.when((pl.col("file_name") == first) & (pl.col("sample") >= 17))
+        .then(pl.col("sample") + 1)
+        .otherwise(pl.col("sample"))
+        .alias("sample"),
+    ).write_csv(run.source)
+    early, unsupported, late = run.inspect()
+    assert early.error == "nonconsecutive samples 16 -> 18"
+    assert "Diff current" in unsupported.error
+    assert late.file_name == third and late.error is None
+
+
+def test_inspect_three_voltage_phases_incomplete(tmp_path: Path) -> None:
+    run = example(tmp_path, ("BB",))
+    pl.read_csv(run.source).drop("UN BB").write_csv(run.source)
+    (report,) = run.inspect()
+    assert report.coverage["BB"].missing_columns == ("UN BB",)
+    assert report.coverage["BB"].nonzero == 120
+    assert report.error == "missing required channel UN BB"
+
+
+def test_vectorized_matches_scalar_positions(tmp_path: Path) -> None:
+    from osc_tools.features.legacy_nominals import LegacyNominals
+
+    run = example(tmp_path, ("CL",))
+    name, plan = next(iter(run.groups.items()))
+    group = pl.read_csv(run.source).with_columns(
+        pl.Series("IA", np.sin(np.arange(40) * 0.37) * 1.67),
+        pl.Series("UN CL", np.linspace(-333.0, 100.0, 40)),
+    )
+    table = LegacyNominals(run.nominals)
+    raw = run._normalize(group, name, table, "CL", "h0", 12)
+    roles = ["IA", "IB", "IC", "IN", "UA CL", "UB CL", "UC CL", "UN CL"]
+    quantities = ["Ip"] * 3 + ["Iz"] + ["Uc"] * 4
+    for i, (role, quantity) in enumerate(zip(roles, quantities, strict=True)):
+        signal = plan.signals[role]
+        assignments = {(plan.version, signal.source_position): (12, quantity)}
+        index = table.index_for("H0", plan.version, assignments, allowed="YES")
+        channel = {
+            "version": plan.version,
+            "source_position": signal.source_position,
+            "kind": "A",
+            "ps": "S",
+        }
+        status, values = index.normalize(
+            channel, group[role], bus=12, quantity=quantity
+        )
+        assert status == "ok"
+        np.testing.assert_array_equal(raw[:, i], np.asarray(values, dtype=np.float32))
+
+
+@pytest.mark.parametrize("value", [float("inf"), 1e100])
+def test_float32_overflow_is_not_a_physical_zero(tmp_path: Path, value: float) -> None:
+    run = example(tmp_path, ("BB",))
+    pl.read_csv(run.source).with_columns(pl.lit(value).alias("IA")).write_csv(
+        run.source
+    )
+    (report,) = run.inspect()
+    assert "nonfinite normalized input" in report.error
+    with pytest.raises(ValueError, match="nonfinite"):
+        run.build(tmp_path / "bad")
+    assert not (tmp_path / "bad").exists()
+
+
+def test_late_cl_and_full_inventory(tmp_path: Path) -> None:
+    """Synthetic distribution only. The late CL columns are empty in the first 157 groups."""
+    kinds = ("BB",) * 157 + ("BBCL",) * 33 + ("CL",) * 2 + ("none",) * 6
+    run = example(tmp_path, kinds)
+    name = list(run.groups)[-1]
+    diff = "H197_Diff current"
+    run.groups[diff] = run.groups.pop(name)
+    pl.read_csv(run.source).with_columns(
+        pl.col("file_name").replace({name: diff})
+    ).write_csv(run.source)
+    report = run.inspect()
+    assert len(report) == 198 and sum(r.samples for r in report) == 7920
+    assert Counter(
+        (r.coverage["BB"].measured, r.coverage["CL"].measured) for r in report
+    ) == {(True, False): 157, (True, True): 33, (False, True): 2, (False, False): 6}
+    assert Counter(r.selected for r in report if r.error is None) == {
+        "BB": 157,
+        "CL": 2,
+    }
+    assert "Diff current" in report[-1].error
+    assert len(list(tmp_path.iterdir())) == 2

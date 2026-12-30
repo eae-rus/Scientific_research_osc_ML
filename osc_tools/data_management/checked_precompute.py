@@ -37,6 +37,27 @@ class GroupPlan:
     signals: dict[str, Signal]
     voltage: str | None = None
 
+    def validate(self) -> None:
+        """Validate full bindings before comparing identities or opening a cache."""
+        if not isinstance(self.version, str) or not self.version.strip():
+            raise ValueError("missing version")
+        if self.voltage not in (None, "BB", "CL"):
+            raise ValueError("invalid voltage selection")
+        for role, signal in self.signals.items():
+            if type(signal.source_position) is not int or signal.source_position < 1:
+                raise ValueError(f"invalid source position at {role}")
+            column = signal.column
+            if not isinstance(column, str) or not column.strip():
+                raise ValueError(f"empty source column at {role}")
+            if column in {
+                "file_name",
+                "sample",
+                "__order",
+                "fft_ready",
+                "voltage_source",
+            } or column.startswith(("ML_", "Target_", "source__")):
+                raise ValueError(f"reserved column {column} at {role}")
+
     @classmethod
     def from_ledger(
         cls,
@@ -64,31 +85,77 @@ class GroupPlan:
             if (
                 type(pos) is not int
                 or not row
-                or not row["included"]
-                or row.get("position") is None
+                or row["included"] is not True
+                or type(row.get("position")) is not int
+                or row["position"] < 1
                 or row.get("issues")
                 or row.get("action") == "defer"
             ):
                 raise ValueError(f"unavailable source A{pos} for {role}")
             signals[role] = Signal(column, pos, row["ps"])
-        return cls(version, signals, voltage)
+        plan = cls(version, signals, voltage)
+        plan.validate()
+        return plan
+
+
+@dataclass(frozen=True)
+class VoltageCoverage:
+    """Counts across four phase inputs, including neutral, before normalization."""
+
+    missing_columns: tuple[str, ...]
+    nulls: int
+    nan: int
+    infinite: int
+    zeros: int
+    nonzero: int
+
+    @property
+    def measured(self) -> bool:
+        return bool(self.zeros or self.nonzero)
+
+
+@dataclass(frozen=True)
+class InputReport:
+    file_name: str
+    samples: int
+    coverage: dict[str, VoltageCoverage]
+    selected: str | None
+    error: str | None
+
+
+def _coverage(
+    group: pl.DataFrame, signals: Mapping[str, Signal]
+) -> dict[str, VoltageCoverage]:
+    result = {}
+    for kind in ("BB", "CL"):
+        missing = []
+        nulls = nan = infinite = zeros = nonzero = 0
+        for phase in "ABCN":
+            key = f"U{phase} {kind}"
+            column = signals[key].column if key in signals else key
+            if column not in group.columns:
+                missing.append(column)
+                continue
+            values = group[column].cast(pl.Float64)
+            nulls += values.null_count()
+            nan += values.is_nan().sum()
+            infinite += values.is_infinite().sum()
+            zeros += (values == 0).sum()
+            nonzero += (values.is_finite() & (values != 0)).sum()
+        result[kind] = VoltageCoverage(
+            tuple(missing), nulls, nan, infinite, zeros, nonzero
+        )
+    return result
 
 
 def select_voltage(group: pl.DataFrame, plan: GroupPlan) -> str:
     """Выбрать один источник на всю группу. Нулевая амплитуда не означает обрыв."""
-    if plan.voltage not in (None, "BB", "CL"):
-        raise ValueError("invalid voltage selection")
-    present = set()
-    for kind in ("BB", "CL"):
-        for phase in "ABCN":
-            key = f"U{phase} {kind}"
-            column = plan.signals[key].column if key in plan.signals else key
-            if (
-                column in group.columns
-                and group[column].cast(pl.Float64).is_finite().any()
-            ):
-                present.add(kind)
-                break
+    plan.validate()
+    return _choose_voltage(_coverage(group, plan.signals), plan)
+
+
+def _choose_voltage(coverage: dict[str, VoltageCoverage], plan: GroupPlan) -> str:
+    present = {kind for kind, stats in coverage.items() if stats.measured}
     if plan.voltage is not None:
         if plan.voltage not in present:
             raise ValueError(f"missing selected voltage {plan.voltage}")
@@ -112,7 +179,7 @@ class CheckedPrecompute:
     num_harmonics: int = 9
     phase_polar_h1_angle_only: bool = False
 
-    def _signature(self) -> dict:
+    def _validate_options(self) -> None:
         if self.split not in ("train", "validation", "test"):
             raise ValueError("invalid split")
         if (
@@ -122,8 +189,15 @@ class CheckedPrecompute:
             raise ValueError("invalid harmonic count")
         if not self.allowed or isinstance(self.allowed, str):
             raise ValueError("explicit tuple of allowed statuses required")
+        if type(self.phase_polar_h1_angle_only) is not bool:
+            raise ValueError("expected boolean h1 flag")
+
+    def _signature(self) -> dict:
+        self._validate_options()
+        for plan in self.groups.values():
+            plan.validate()
         return {
-            "schema": 1,
+            "schema": 2,
             "split": self.split,
             "source": digest(self.source),
             "nominals": digest(self.nominals),
@@ -147,14 +221,23 @@ class CheckedPrecompute:
         return checked_frame(folder, self._signature, self._calculate)
 
     def _normalize(
-        self, group: pl.DataFrame, name: str, table: LegacyNominals
-    ) -> tuple[np.ndarray, str]:
+        self,
+        group: pl.DataFrame,
+        name: str,
+        table: LegacyNominals,
+        voltage: str,
+        h: str,
+        bus: int,
+    ) -> np.ndarray:
         """Отсчёты × 8 в относительных единицах. Пропуск в обязательном входе запрещён."""
-        h, bus = identity(name)
-        if bus is None:
-            raise ValueError("Diff current has no approved eight-channel mapping")
+        samples = group["sample"].to_numpy()
+        # Один file_name задаёт одно непрерывное окно. Не склеиваем разрывы
+        # и не сортируем исходные строки без подтверждённой временной сетки.
+        bad = (samples[1:] <= samples[:-1]) | (np.diff(samples) != 1)
+        if bad.any():
+            i = int(bad.argmax())
+            raise ValueError(f"nonconsecutive samples {samples[i]} -> {samples[i + 1]}")
         plan = self.groups[name]
-        voltage = select_voltage(group, plan)
         quantities = {"IA": "Ip", "IB": "Ip", "IC": "Ip", "IN": "Iz"}
         quantities.update(
             {
@@ -188,17 +271,19 @@ class CheckedPrecompute:
                 raise ValueError(f"{role}: null sample")
             if samples.is_nan().any():
                 raise ValueError(f"{role}: NaN sample")
-            status, values = index.normalize(
-                channel, samples, bus=bus, quantity=quantity
-            )
-            if status != "ok":
+            status, divisor = index.checked_divisor(channel, bus=bus, quantity=quantity)
+            if divisor is None:
                 raise ValueError(f"{role} at A{signal.source_position}: {status}")
-            raw[:, i] = values
-        if not np.isfinite(raw).all():
-            raise ValueError("nonfinite normalized input")
-        return raw, voltage
+            # Как в normalize, делим в Float64 и округляем лишь при записи в Float32.
+            with np.errstate(over="ignore", invalid="ignore"):
+                np.divide(samples.to_numpy(), divisor, out=raw[:, i], dtype=np.float64)
+            if not np.isfinite(raw[:, i]).all():
+                raise ValueError(
+                    f"{role} at A{signal.source_position}: nonfinite normalized input"
+                )
+        return raw
 
-    def _calculate(self) -> pl.DataFrame:
+    def _read_source(self) -> pl.DataFrame:
         with self.source.open(encoding="utf-8-sig", newline="") as stream:
             header = next(csv.reader(stream, strict=True), [])
         if len(header) != len(set(header)) or not {"file_name", "sample"} <= set(
@@ -216,31 +301,87 @@ class CheckedPrecompute:
             or data["sample"].null_count()
         ):
             raise ValueError("missing input rows or keys")
-        if set(data["file_name"].unique()) != set(self.groups):
-            raise ValueError("group plan does not cover exactly the input names")
+        if "__order" in header:
+            raise ValueError("reserved column __order")
+        return data
+
+    def _groups(
+        self,
+        data: pl.DataFrame,
+    ) -> Iterator[tuple[InputReport, pl.DataFrame, np.ndarray | None]]:
         table = LegacyNominals(self.nominals)
-        labeled = add_base_labels(clean_labels(data))
+        remaining = set(self.groups)
+        for group in data.with_row_index("__order").partition_by(
+            "file_name", maintain_order=True
+        ):
+            name = group["file_name"][0]
+            remaining.discard(name)
+            plan = self.groups.get(name)
+            coverage = {}
+            voltage = None
+            try:
+                if plan is not None:
+                    plan.validate()
+                coverage = _coverage(group, plan.signals if plan else {})
+                if plan is None:
+                    raise ValueError("missing group plan")
+                h, bus = identity(name)
+                if bus is None:
+                    raise ValueError(
+                        "Diff current has no approved eight-channel mapping"
+                    )
+                voltage = _choose_voltage(coverage, plan)
+                values = self._normalize(group, name, table, voltage, h, bus)
+            except (ValueError, pl.exceptions.InvalidOperationError) as exc:
+                yield (
+                    InputReport(name, group.height, coverage, voltage, str(exc)),
+                    group,
+                    None,
+                )
+            else:
+                yield (
+                    InputReport(name, group.height, coverage, voltage, None),
+                    group,
+                    values,
+                )
+        for name in sorted(remaining):
+            yield (
+                InputReport(name, 0, {}, None, "group absent from CSV"),
+                pl.DataFrame(),
+                None,
+            )
+
+    def inspect(self) -> list[InputReport]:
+        """Audit all input groups, including failed ones. No FFT, cache or file writes."""
+        self._validate_options()
+        return [report for report, _, _ in self._groups(self._read_source())]
+
+    def _calculate(self) -> pl.DataFrame:
+        data = self._read_source()
+        header = data.columns
+        ml_cols = get_ml_columns(data)
         order = []
         ready = []
         selected = {}
 
         def batches() -> Iterator[tuple[pl.DataFrame, np.ndarray, np.ndarray]]:
-            for group in labeled.with_row_index("__order").partition_by(
-                "file_name", maintain_order=True
-            ):
-                name = group["file_name"][0]
-                try:
-                    values, selected[name] = self._normalize(group, name, table)
-                except ValueError as exc:
-                    raise ValueError(f"{name}: {exc}") from exc
+            for report, group, values in self._groups(data):
+                if values is None:
+                    raise ValueError(f"{report.file_name}: {report.error}")
+                selected[report.file_name] = report.selected
                 order.extend(group["__order"])
                 ready.append(np.arange(group.height) >= FFT_WINDOW - 1)
                 # Все восемь позиций проверены. Измеренный ноль не маскируется.
-                yield group, values, np.zeros(8, dtype=bool)
+                labels = group.select("file_name", "sample", *ml_cols)
+                yield (
+                    add_base_labels(clean_labels(labels)),
+                    values,
+                    np.zeros(8, dtype=bool),
+                )
 
         features = feature_frame(
             batches(),
-            get_ml_columns(labeled),
+            ml_cols,
             self.num_harmonics,
             self.phase_polar_h1_angle_only,
         )
