@@ -657,6 +657,15 @@ def audit_dfr(root, source, dest, inventory):
             and r["source"] not in selected
         )[:100]
     )
+    # Keep the original pilot and add a deterministic slice of each multiplicity.
+    strata = defaultdict(list)
+    for row in rows("candidates.csv"):
+        if row["kind"] == "bresler" and row["source"] not in selected:
+            count = int(row["same_rate_count"])
+            if 2 <= count <= 9:
+                strata[count].append(row["source"])
+    for versions in strata.values():
+        selected.update(sorted(versions)[:10])
     brs = {
         r["source"]: (int(r["analog"]), int(r["samples"]), float(r["rate"]))
         for r in rows("candidates.csv")
