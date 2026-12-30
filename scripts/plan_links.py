@@ -458,6 +458,235 @@ def registered_inputs(data):
     return nd, [i + 1 for i in range(nd) if data[pos + i // 8] & (1 << (i % 8))]
 
 
+def si(label):
+    label = label.strip().replace("В", "V").replace("А", "A")
+    if label in ("кV", "kV", "кA", "kA"):
+        return label[-1], 1000
+    return label, 1
+
+
+def sample_positions(n):
+    import numpy as np
+
+    return np.linspace(0, n - 1, min(n, 17), dtype=int)
+
+
+def sample_features(view):
+    """Keep the same positions and calibration as evidence. Never infer a link here."""
+    import numpy as np
+
+    fields, _, _, x, _, _ = view
+    side = np.array([r[12] if len(r) == 13 else "S" for r in fields])
+    if not np.isin(side, ["P", "S"]).all():
+        raise ValueError("invalid side")
+    ratio = np.array(
+        [
+            float(r[10]) / float(r[11]) if len(r) == 13 and r[12] == "S" else 1.0
+            for r in fields
+        ]
+    )
+    ratio *= np.array([si(r[4])[1] for r in fields])
+    return (
+        x[sample_positions(len(x))],
+        side == "S",
+        np.array([float(r[5]) for r in fields]),
+        ratio,
+    )
+
+
+def screen_samples(native, features):
+    """Necessary conditions for the two full comparisons; omit unit rejection conservatively."""
+    import numpy as np
+
+    x, secondary, step, ratio = features
+    meta = native.cfg.analog_channels
+    v = np.asarray(native.analog).T
+    v = v[sample_positions(len(v))]
+    primary = np.array([m.pors == "P" for m in meta])
+    factor = np.where(
+        secondary,
+        np.where(primary, [m.secondary / m.primary for m in meta], 1.0),
+        np.where(primary, 1.0, [m.primary / m.secondary for m in meta]),
+    )
+    nf = np.array(
+        [
+            (m.primary / m.secondary if m.pors == "S" else 1.0) * si(m.unit)[1]
+            for m in meta
+        ]
+    )
+    tol = np.abs(step) * 1.1 + 1e-6
+    steps = np.abs(nf * [m.a for m in meta]) + np.abs(ratio * step)
+
+    def close(a, b, bound):
+        return np.isclose(a, b, atol=bound[:, None, :], rtol=3e-6, equal_nan=True).all(
+            axis=(1, 2)
+        )
+
+    return close(v.astype(float) * factor[:, None, :], x, tol) | close(
+        x * ratio[:, None, :], v * nf, steps + 1e-6
+    )
+
+
+def classic_codes(data, native):
+    """Read signed classic BRS codes only when frame size and scaling are verified."""
+    import numpy as np
+
+    if data[:4] != bytes((2, 12, 7, 6)):
+        return None
+    offset = int.from_bytes(data[12:16], "little")
+    n = native.total_samples
+    stride, tail = divmod(len(data) - offset, n)
+    if tail or stride < 2 * native.analog_count:
+        return None
+    codes = np.ndarray(
+        (n, native.analog_count),
+        dtype="<i2",
+        buffer=data,
+        offset=offset,
+        strides=(stride, 2),
+    )
+    meta = native.cfg.analog_channels
+    calibrated = codes * [m.a for m in meta] + [m.b for m in meta]
+    return codes if np.array_equal(calibrated, np.asarray(native.analog).T) else None
+
+
+def screen_groups(groups, pairs, get_pair, get_native, dest, controls):
+    import numpy as np
+    from osc_tools.io.analog_trace import analog_fingerprint
+    from concurrent.futures import ThreadPoolExecutor
+    from time import perf_counter
+
+    counts = []
+    comparisons = []
+    errors = []
+    baseline = {
+        (r["brs"], r["pair"])
+        for r in controls
+        if r["primary_close"] == "True" or r["within_P5"] == "True"
+    }
+    # Preserve the independent, time-matched potential miss for a separate full check.
+    watch = {
+        (r["brs"], r["pair"])
+        for r in controls
+        if float(r["start_us"]) == 0 and (r["brs"], r["pair"]) not in baseline
+    }
+
+    def feature(vid):
+        try:
+            view = get_pair(vid)
+            return (
+                vid,
+                (sample_features(view), analog_fingerprint(view[4].T).ordered),
+                None,
+            )
+        except (ValueError, OSError, IndexError, ZeroDivisionError) as e:
+            return vid, None, str(e)
+
+    with ThreadPoolExecutor(4) as pool:
+        for shape, versions in sorted(
+            groups.items(), key=lambda item: len(pairs[item[0]])
+        ):
+            t = perf_counter()
+            keys = []
+            samples = []
+            by_code = defaultdict(set)
+            for key, sample, error in pool.map(feature, sorted(pairs[shape])):
+                if error is not None:
+                    errors.append(("pair", key, error))
+                    continue
+                keys.append(key)
+                samples.append(sample[0])
+                by_code[sample[1]].add(key)
+            if not samples:
+                raise ValueError("empty screen group")
+            features = tuple(np.stack(v) for v in zip(*samples))
+            if len(keys) > 100:
+                print(
+                    "indexed",
+                    shape,
+                    len(keys),
+                    round(perf_counter() - t, 2),
+                    flush=True,
+                )
+            for vid in sorted(versions):
+                try:
+                    native, registration, codes = get_native(vid)
+                except (OSError, ValueError) as e:
+                    errors.append(("brs", vid, str(e)))
+                    continue
+                if (
+                    native.analog_count,
+                    native.total_samples,
+                    native.cfg.sample_rates[0][0],
+                ) != shape:
+                    raise ValueError("native shape")
+                t = perf_counter()
+                keep = {
+                    keys[i] for i in np.flatnonzero(screen_samples(native, features))
+                }
+                raw_hits = (
+                    by_code.get(analog_fingerprint(codes.T).ordered, set())
+                    if codes is not None
+                    else set()
+                )
+                via_sample = keep.copy()
+                keep.update(raw_hits)
+                elapsed = perf_counter() - t
+                forced = {w for v, w in watch if v == vid} - keep
+                counts.append(
+                    (
+                        vid,
+                        *shape,
+                        len(pairs[shape]),
+                        len(keys),
+                        len(keep),
+                        len(forced),
+                        codes is not None,
+                        len(raw_hits),
+                        elapsed,
+                    )
+                )
+                for w in sorted(keep | forced):
+                    view = get_pair(w)
+                    result = evidence(native, view, registration)
+                    identical = (
+                        np.array_equal(codes, view[4]) if codes is not None else None
+                    )
+                    if w in raw_hits and not identical:
+                        raise ValueError("code comparison failed")
+                    comparisons.append(
+                        dict(
+                            brs=vid,
+                            pair=w,
+                            screen=w in keep,
+                            sample_match=w in via_sample,
+                            identical_codes=identical,
+                            native_offsets=json.dumps(
+                                [m.b for m in native.cfg.analog_channels]
+                            ),
+                            decision="review",
+                            reviewer="",
+                            **result,
+                        )
+                    )
+    hits = {
+        (r["brs"], r["pair"])
+        for r in comparisons
+        if r["screen"] and (r["primary_close"] or r["within_P5"])
+    }
+    if not baseline or not baseline <= hits:
+        raise ValueError("lost positive controls")
+    table(
+        "screen.csv",
+        "brs analog samples rate total indexed kept forced codes_available code_hits seconds",
+        counts,
+    )
+    table("matches.csv", " ".join(comparisons[0]), (r.values() for r in comparisons))
+    if errors:
+        table("deferred.csv", "kind version reason", errors)
+    print("index", len(counts), len(comparisons), len(hits), len(errors))
+
+
 def evidence(native, view, registration=None):
     import numpy as np
     from osc_tools.io.analog_trace import analog_fingerprint
@@ -518,12 +747,6 @@ def evidence(native, view, registration=None):
             for r in fields
         ]
     )
-
-    def si(label):
-        label = unit(label)
-        if label in ("кV", "kV", "кA", "kA"):
-            return label[-1], 1000
-        return label, 1
 
     native_units = [si(m.unit) for m in native.cfg.analog_channels]
     export_units = [si(r[4]) for r in fields]
@@ -625,7 +848,7 @@ def evidence(native, view, registration=None):
     )
 
 
-def audit_dfr(root, source, dest, inventory):
+def audit_dfr(root, source, dest, inventory, control=None):
     from osc_tools.io.oscillogram import load_oscillogram, iter_ekra_records
     from osc_tools.io.analog_trace import analog_view
     from osc_tools.io.discrete_trace import decode
@@ -671,7 +894,26 @@ def audit_dfr(root, source, dest, inventory):
         for r in rows("candidates.csv")
         if r["source"] in selected and 1 <= int(r["same_rate_count"]) <= 9
     }
-    needed = set().union(*(pairs[k] for k in [*ids.values(), *brs.values()]))
+    if control:
+        with (control / "brs.csv").open(encoding="utf-8-sig", newline="") as f:
+            controls = list(csv.DictReader(f, delimiter=";"))
+        wanted = {r["brs"] for r in controls}
+        largest = set(sorted(pairs, key=lambda k: len(pairs[k]), reverse=True)[:3])
+        cohorts = defaultdict(list)
+        for row in rows("candidates.csv"):
+            if row["kind"] != "bresler" or row["error"]:
+                continue
+            key = int(row["analog"]), int(row["samples"]), float(row["rate"])
+            if key in largest:
+                cohorts[key].append(row["source"])
+        brs = {v: k for v, k in brs.items() if v in wanted}
+        for k, versions in cohorts.items():
+            for v in sorted(versions)[:12]:
+                brs[v] = k
+    needed = set().union(*(pairs[k] for k in brs.values()))
+    if not control:
+        for k in ids.values():
+            needed.update(pairs[k])
     roots = [system_path(p) for p in [CONFIG["roots"]["october"], *CONFIG["waves"]]]
     local = {}
     for r in rows("origins.csv"):
@@ -693,8 +935,7 @@ def audit_dfr(root, source, dest, inventory):
             raise ValueError("changed component")
         return data
 
-    cache = {}
-    for vid in sorted(needed):
+    def get_pair(vid):
         parts = local.get(vid)
         if vid in index.outputs:
             parts = [(root / path, h) for path, h in zip(*index.outputs[vid])]
@@ -707,7 +948,25 @@ def audit_dfr(root, source, dest, inventory):
             if all(r[4] in ("А", "В", "кВ", "A", "V", "kV") for r in decoded[0]):
                 enc, view = "cp866", decoded
         nd = int(cfg.splitlines()[1].split(b",")[2].strip()[:-1])
-        cache[vid] = (*view, decode(cfg, dat, enc) if nd else None)
+        return (*view, decode(cfg, dat, enc) if nd else None)
+
+    if control:
+
+        def get_native(vid):
+            path, h = (
+                local[vid][0]
+                if vid in local
+                else (root / index.outputs[vid][0][0], index.outputs[vid][1][0])
+            )
+            data = checked(path, h)
+            native = load_oscillogram(path)
+            return native, registered_inputs(data), classic_codes(data, native)
+
+        groups = defaultdict(list)
+        for v, k in brs.items():
+            groups[k].append(v)
+        return screen_groups(groups, pairs, get_pair, get_native, dest, controls)
+    cache = {v: get_pair(v) for v in sorted(needed)}
     print("decoded", len(cache), flush=True)
 
     def identity(hashes):
@@ -855,7 +1114,14 @@ def main():
     group.add_argument("--audit-dfr", type=Path)
     parser.add_argument("--source", type=Path, default=ROOT / "links09")
     parser.add_argument("--dest", type=Path, required=True)
+    parser.add_argument(
+        "--screen-brs",
+        type=Path,
+        help="Completed control run with brs.csv; requires --audit-dfr",
+    )
     args = parser.parse_args()
+    if args.screen_brs and not args.audit_dfr:
+        parser.error("--screen-brs requires --audit-dfr")
     CONFIG = json.loads(read(ROOT / "config.json"))
     inputs = [
         ROOT / name
@@ -911,6 +1177,13 @@ def main():
         for path, h in checksums(files).items():
             if previous[path] != h:
                 raise ValueError("mixed input " + path)
+    if args.screen_brs:
+        controls = args.screen_brs / "brs.csv"
+        manifest = args.screen_brs / "complete.json"
+        old_run = json.loads(read(manifest))
+        if checksums([controls])[str(controls)] != old_run["outputs"][str(controls)]:
+            raise ValueError("changed controls")
+        inputs.extend([manifest, controls])
     before = checksums(inputs)
     if args.source == ROOT / "links09" and not args.v1_root:
         for path, h in before.items():
@@ -920,7 +1193,7 @@ def main():
     OUT.mkdir(parents=True, exist_ok=False)
     (OUT / "inputs.json").write_text(json.dumps(before, indent=2), "utf8")
     if args.audit_dfr:
-        audit_dfr(args.audit_dfr, args.source, OUT, inventory)
+        audit_dfr(args.audit_dfr, args.source, OUT, inventory, args.screen_brs)
     elif args.candidates:
         rows = list(candidate_rows(args.source))
         if len(rows) != len({(r[0], r[1]) for r in rows}):

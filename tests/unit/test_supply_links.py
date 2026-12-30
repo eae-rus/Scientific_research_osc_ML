@@ -240,3 +240,50 @@ def test_registered_inputs_uses_one_based_mask():
     pack_into("<I", data, 12, 213)
     with pytest.raises(ValueError):
         registered_inputs(data)
+
+
+def test_screen_preserves_both_calibrations_and_missing_values():
+    from types import SimpleNamespace as NS
+    import numpy as np
+    from scripts.plan_links import sample_features, screen_samples, sample_positions
+
+    meta = NS(primary=100, secondary=1, pors="P", unit="V", a=0.01)
+    values = np.arange(35, dtype=float) * 1000
+    values[0] = np.nan
+    native = NS(cfg=NS(analog_channels=[meta]), analog=[values])
+
+    def feature(unit, ratio, values):
+        row = f"1,U,A,,{unit},0.001,0,0,0,0,{ratio},1,S".split(",")
+        return sample_features(([row], None, None, values[:, None], None, None))
+
+    features = [
+        feature("V", 10, values / 100),
+        feature("кВ", 1, values / 1000),
+        feature("V", 100, np.nan_to_num(values / 100)),
+        feature("V", 100, values),
+    ]
+    stacked = tuple(np.stack(column) for column in zip(*features))
+    assert screen_samples(native, stacked).tolist() == [True, True, False, False]
+    assert sample_positions(2).tolist() == [0, 1]
+    assert len(set(sample_positions(35))) == 17
+
+
+def test_classic_code_index_does_not_guess_frame_size():
+    from types import SimpleNamespace as NS
+    import numpy as np
+    from scripts.plan_links import classic_codes
+
+    data = bytearray(216)
+    data[:4] = bytes((2, 12, 7, 6))
+    pack_into("<I", data, 12, 210)
+    pack_into("<hBhB", data, 210, -3, 0, 5, 1)
+    native = NS(
+        total_samples=2,
+        analog_count=1,
+        analog=[[4, 20]],
+        cfg=NS(analog_channels=[NS(a=2.0, b=10.0)]),
+    )
+    np.testing.assert_array_equal(classic_codes(data, native), [[-3], [5]])
+    assert classic_codes(data + b"x", native) is None
+    native.cfg.analog_channels[0].b = 0
+    assert classic_codes(data, native) is None
