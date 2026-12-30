@@ -84,6 +84,34 @@ class SupplyIndex:
             else:
                 yield other, "different_components"
 
+    def release_pair(self, legacy, cfg_sha256, dat_sha256):
+        """Resolve an existing CFG/DAT pair, never a replacement or an event ID.
+
+        Return (reason, exact version or None, all candidates). Extra components
+        require separate evidence. A legacy name alone cannot select a version.
+        """
+        if not legacy or not all(
+            re.fullmatch("[0-9a-f]{64}", h) for h in (cfg_sha256, dat_sha256)
+        ):
+            raise ValueError("expected a release name and two SHA-256 digests")
+        named = self.by_h.get(legacy, set())
+        same_dat = self.by_main.get(("pair", dat_sha256), set())
+        candidates = tuple(sorted(named | same_dat))
+        matching = [v for v in same_dat if self.versions[v].cfg == (cfg_sha256,)]
+        if matching:
+            if len(matching) != 1 or len(self.versions[matching[0]].slots) != 2:
+                return "check_sidecars", None, candidates
+            version = matching[0]
+            if version not in named:
+                return "different_key", None, candidates
+            reason = "matching_variant" if len(candidates) > 1 else "exact_pair"
+            return reason, version, candidates
+        if same_dat:
+            return "dat_only", None, candidates
+        if named:
+            return "one_by_H" if len(named) == 1 else "several_by_H", None, candidates
+        return "release_only", None, candidates
+
     def plan(self, defaults):
         """Existing defaults are explicitly keyed by version. Keep their original paths."""
         for vid in sorted(self.versions):

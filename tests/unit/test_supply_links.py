@@ -81,6 +81,35 @@ def test_rebuild():
     assert build(rows) == initial
 
 
+def test_release_pair_requires_both_hashes_and_preserves_alternatives():
+    key = md5(b"data").hexdigest()
+    cfg, dat, changed = (sha256(x).hexdigest() for x in (b"cfg", b"data", b"other"))
+    index = SupplyIndex()
+    assert index.release_pair(key, cfg, dat) == ("release_only", None, ())
+    first = index.add("P1", "old", pair(key))
+    assert index.add("V1", "new", pair("alias")) == first
+    assert index.release_pair(key, cfg, dat) == ("exact_pair", first, (first,))
+    assert index.release_pair("short_name", cfg, dat) == (
+        "different_key",
+        None,
+        (first,),
+    )
+    assert index.release_pair(key, changed, dat) == ("dat_only", None, (first,))
+    assert index.release_pair(key, cfg, changed) == ("one_by_H", None, (first,))
+    second = index.add("V1", "new", pair("variant", cfg=b"new"))
+    both = tuple(sorted((first, second)))
+    assert index.release_pair(key, cfg, dat) == ("matching_variant", first, both)
+    assert index.release_pair(key, cfg, changed) == ("several_by_H", None, both)
+    sidecar = index.add("third", "new", pair("another", extra=b"hdr"))
+    assert index.release_pair(key, cfg, dat) == (
+        "check_sidecars",
+        None,
+        tuple(sorted((*both, sidecar))),
+    )
+    with pytest.raises(ValueError):
+        index.release_pair(key, "", dat)
+
+
 def test_sidecar_and_id():
     i = SupplyIndex()
     v = i.add("one", "a", pair("x", extra=b"a"))
