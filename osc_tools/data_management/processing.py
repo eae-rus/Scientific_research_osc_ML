@@ -135,7 +135,7 @@ def extract_frequencies(file_path: str, threshold: float = 0.1, isPrintMessege: 
         return (0, 0)
 
 
-def frequency_inventory(source_dir, threshold=0.1, *, hashes=False):
+def frequency_inventory(source_dir, threshold=0.1, *, hashes=False, allow_cp1251=False):
     """Yield private per-occurrence decisions. Never infer frequencies from directories."""
     root = system_path(source_dir)
     for event in inventory(root, {"hashes": hashes}, hash_kinds={"pair"}):
@@ -156,7 +156,13 @@ def frequency_inventory(source_dir, threshold=0.1, *, hashes=False):
             if hashes and hashlib.sha256(raw).hexdigest() != cfg["sha256"]:
                 yield dict(item, status="changed")
                 continue
-            info = parse_cfg(raw)
+            try:
+                info = parse_cfg(raw)
+            except UnicodeDecodeError:
+                if not allow_cp1251 or raw.startswith(b"\xef\xbb\xbf"):
+                    raise
+                info = parse_cfg(raw, "cp1251")
+                item["encoding"] = "cp1251"
         except UnicodeDecodeError:
             item["status"] = "encoding"
         except ValueError:
@@ -178,7 +184,7 @@ def frequency_inventory(source_dir, threshold=0.1, *, hashes=False):
 
 
 def grouping_by_sampling_rate_and_network(source_dir: str, threshold: float = 0.1,
-                                          isPrintMessege: bool = False, *, destination=None):
+                                          isPrintMessege: bool = False, *, destination=None, allow_cp1251=False):
     """Plan by default. An explicit disjoint destination stages closed copies only."""
     source = system_path(source_dir).resolve(strict=True)
     if destination is not None:
@@ -187,12 +193,13 @@ def grouping_by_sampling_rate_and_network(source_dir: str, threshold: float = 0.
             raise ValueError("overlapping roots")
         target.mkdir(parents=True, exist_ok=False)
     decisions = []
-    for row in frequency_inventory(source, threshold):
+    for row in frequency_inventory(source, threshold, allow_cp1251=allow_cp1251):
         if destination is not None and row["status"] == "ready":
             folder = target / f"f_network = {row['network']} and f_rate = {row['rate']}"
             folder.mkdir(exist_ok=True)
             try:
-                report = prepare_one(source / row["path"], "closed", folder)
+                report = prepare_one(source / row["path"], "closed", folder,
+                                     encoding=row.get("encoding", "utf-8-sig"))
                 row.update(status="copied", output=str(report["output"].relative_to(target)))
             except FileExistsError:
                 row["status"] = "collision"

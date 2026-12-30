@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 import csv
 import re
 import warnings
@@ -6,9 +7,8 @@ from collections import Counter
 from tqdm import tqdm
 
 from osc_tools.data_management.channel_phases import phase_field_from_name, phase_from_name
-from osc_tools.data_management.voltage_review import (
-    LINE_PHASES, incomplete_voltages, ordered_input_voltages, voltage_name,
-)
+from osc_tools.data_management.analog_plan import plan_analogs, VERSION
+from osc_tools.data_management.voltage_review import LINE_PHASES
 
 
 def audit_analog_templates(rows):
@@ -57,17 +57,6 @@ def audit_analog_templates(rows):
                 flags.append("line_order")
         yield number, flags
 
-
-def _warn_voltage_groups(names, path):
-    names = [name.strip() for name in names]
-    for name, count in Counter(names).items():
-        if count > 1 and name.startswith("U") and phase_from_name(name) in LINE_PHASES:
-            warnings.warn(f"{path}: проверьте повтор линейного напряжения {name}",
-                          UserWarning, stacklevel=3)
-    issues = incomplete_voltages(names)
-    if issues:
-        warnings.warn(f"{path}: проверьте фазные напряжения {issues}",
-                      UserWarning, stacklevel=3)
 
 # Этот файл будет содержать функции для работы с именами сигналов в файлах осциллограмм,
 # включая поиск, переименование и разрешение конфликтов.
@@ -185,61 +174,35 @@ def rename_analog_signals(source_dir: str, csv_dir: str, encoding: str = 'utf8',
         None
     """
     code_map = {}
-    review_keys = set()
-    with open(csv_dir, mode='r', encoding=encoding) as file:
+    with open(csv_dir, encoding=encoding, newline="") as file:
         reader = csv.DictReader(file, delimiter=delimiter)
+        if not reader.fieldnames:
+            raise ValueError("empty analog dictionary")
+        reader.fieldnames[0] = reader.fieldnames[0].lstrip("\ufeff")
+        if not {"Key", "universal_code"} <= set(reader.fieldnames):
+            raise KeyError("expected Key and universal_code")
         for row in reader:
-            key = row['Key']
-            universal_code = row['universal_code']
-            if universal_code == "?":
-                review_keys.add(key)
-            is_name_determined = universal_code != '-' and universal_code != '?'
-            if is_name_determined:
-                code_map[key] = universal_code
+            key = row["Key"]
+            if key in code_map:
+                raise ValueError(f"duplicate dictionary key: {key!r}")
+            code_map[key] = row["universal_code"]
 
-    print("Подсчитываем общее количество файлов в исходном каталоге...")
-    total_files = sum([len(files) for r, d, files in os.walk(source_dir)])
-    print(f"Общее количество файлов: {total_files}, начинаем обработку...")
-    with tqdm(total=total_files, desc="Переименование аналоговых сигналов") as pbar:
-        for root, dirs, files in os.walk(source_dir):
-            for file in files:
-                pbar.update(1)
-                if file.lower().endswith(".cfg"):
-                    file_path = os.path.join(root, file)
-                    with open(file_path, 'r', encoding='utf-8') as file_content:
-                        # FIXME: Нет защиты от защищенных и/или ошибочных файлов
-                        lines = file_content.readlines()
-                        if len(lines) >= 2:
-                            count_all_signals_str, count_analog_signals_str, count_digital_signals_str = lines[1].split(',')
-                            count_analog_signals = int(count_analog_signals_str[:-1])
-                            source = [line.split(',')[1:5] for line in lines[2:2 + count_analog_signals]]
-                            ordered = ordered_input_voltages(source) if all(len(row) == 4 for row in source) else {}
-                            for i in range(count_analog_signals):
-                                analog_signal = lines[2 + i].split(',') # получение аналогового сигнала
-                                # TODO: добавить единую функцию для генерации комбинированного имени сигнала
-                                name, phase = analog_signal[1], analog_signal[2] # получаем имя, фазу и единицу измерения
-                                name, phase = name.replace(' ', ''), phase.replace(' ', ''),
-                                signal_name = name + ' | phase:' + phase # создание комбинированного имени сигнала
-                                code = code_map.get(signal_name)
-                                if i + 1 in ordered and (signal_name in review_keys or code in (
-                                    "U | CableLine-1 | phase: B", "U | CableLine-1 | phase: C",
-                                    "U | BusBar-1 | phase: A", "U | BusBar-1 | phase: B",
-                                    "U | BusBar-1 | phase: AB", "U | BusBar-1 | phase: BC",
-                                )):
-                                    code = ordered[i + 1]
-                                if code:
-                                    analog_signal[1] = voltage_name(code)
-                                    analog_signal[2] = phase_field_from_name(
-                                        analog_signal[1], analog_signal[2]
-                                    )
-                                    lines[2 + i] = ','.join(analog_signal)
-                            _warn_voltage_groups(
-                                (line.split(',')[1] for line in lines[2:2 + count_analog_signals]),
-                                file_path,
-                            )
+    for root, _, files in os.walk(source_dir):
+        for filename in files:
+            if filename.lower().endswith(".cfg"):
+                path = Path(root) / filename
+                data = path.read_bytes()
+                try:
+                    content = data.decode("utf8")
+                    cfg_encoding = "utf8"
+                except UnicodeDecodeError:
+                    content = data.decode("cp1251")
+                    cfg_encoding = "cp1251"
+                result, changed, _ = _rename_duplicate_analog_signals_in_lines(
+                    content.splitlines(keepends=True), str(path), code_map)
+                if changed:
+                    path.write_bytes("".join(result).encode(cfg_encoding))
 
-                    with open(file_path, 'w', encoding='utf-8') as file_content:
-                        file_content.writelines(lines)
 
 def rename_digital_signals(source_dir: str, csv_dir: str, encoding: str = 'utf8', delimiter: str = ',') -> None:
     """
@@ -254,47 +217,40 @@ def rename_digital_signals(source_dir: str, csv_dir: str, encoding: str = 'utf8'
     Returns:
         None
     """
-    code_map = {}
-    with open(csv_dir, mode='r', encoding=encoding) as file:
-        reader = csv.DictReader(file, delimiter=delimiter)
+    from .name_stage import digital_target
+
+    codes = {}
+    with open(csv_dir, encoding=encoding, newline="") as stream:
+        reader = csv.DictReader(stream, delimiter=delimiter)
+        if not reader.fieldnames:
+            raise ValueError("empty digital dictionary")
+        reader.fieldnames[0] = reader.fieldnames[0].lstrip("\ufeff")
         for row in reader:
-            key = row['Key']
-            universal_code = row['universal_code']
-            is_name_determined = universal_code != '-' and universal_code != '?'
-            if is_name_determined:
-                code_map[key] = universal_code
+            if row["Key"] in codes:
+                raise ValueError("duplicate digital key")
+            codes[row["Key"]] = row["universal_code"]
+    standard = set(codes.values()) - {"", "-", "?"}
+    for path in Path(source_dir).rglob("*.cfg"):
+        original = path.read_bytes()
+        lines = original.decode("utf8").splitlines(keepends=True)
+        total, analog, digital = lines[1].split(",")
+        start = 2 + int(analog.strip()[:-1])
+        end = start + int(digital.strip()[:-1])
+        if end > len(lines) or end != 2 + int(total):
+            raise ValueError("inconsistent CFG counts")
+        for i in range(start, end):
+            fields = lines[i].split(",")
+            if len(fields) not in (3, 5) or fields[-1].strip() not in ("0", "1"):
+                raise ValueError("ambiguous digital row")
+            name = fields[1]
+            fields[1], phase, _, _, _ = digital_target(name, codes.get(name), fields[2], standard, len(fields)==5)
+            if len(fields)==5:
+                fields[2] = phase
+            lines[i] = ",".join(fields)
+        result = "".join(lines).encode("utf8")
+        if result != original:
+            path.write_bytes(result)
 
-    print("Подсчитываем общее количество файлов в исходном каталоге...")
-    total_files = sum([len(files) for r, d, files in os.walk(source_dir)])
-    print(f"Общее количество файлов: {total_files}, начинаем обработку...")
-    with tqdm(total=total_files, desc="Переименование цифровых сигналов") as pbar:
-        for root, dirs, files in os.walk(source_dir):
-            for file in files:
-                pbar.update(1)
-                if file.lower().endswith(".cfg"):
-                    file_path = os.path.join(root, file)
-                    with open(file_path, 'r', encoding='utf-8') as file_content:
-                        # FIXME: Нет защиты от защищенных и/или ошибочных файлов
-                        lines = file_content.readlines()
-                        if len(lines) >= 2:
-                            count_all_signals_str, count_analog_signals_str, count_digital_signals_str = lines[1].split(',')
-                            count_analog_signals = int(count_analog_signals_str[:-1])
-                            count_digital_signals = int(count_digital_signals_str[:-2])
-                            for i in range(count_digital_signals):
-                                digital_signal = lines[2 + count_analog_signals + i].split(',') # получение аналогового сигнала
-                                if len(digital_signal) == 1: # защита от неверного количества сигналов
-                                    break
-                                signal_name = digital_signal[1] # получение имени
-                                if signal_name in code_map:
-                                    digital_signal[1] = code_map[signal_name]
-                                    if len(digital_signal) >= 5:
-                                        digital_signal[2] = phase_field_from_name(
-                                            digital_signal[1], digital_signal[2]
-                                        )
-                                    lines[2 + count_analog_signals + i] = ','.join(digital_signal)
-
-                    with open(file_path, 'w', encoding='utf-8') as file_content:
-                        file_content.writelines(lines)
 
 def rename_one_signals(source_dir: str, old_name: str, new_name: str) -> None:
     """
@@ -466,208 +422,34 @@ def _extract_signal_names_from_cfg_lines(lines: list[str], file_path_for_error_m
 
     return signal_names, None
 
-def _parse_analog_signal_name_for_section(signal_name: str) -> dict | None:
-        """
-        Разбирает имя аналогового сигнала для извлечения его компонентов, уделяя особое внимание номеру секции.
-        Пример: "U | BusBar-1 | phase: A" -> {'prefix': "U | BusBar-", 'section': "1", 'suffix': " | phase: A"}
-        Пример: "I | Bus-12" -> {'prefix': "I | Bus-", 'section': "12", 'suffix': ""}
-        Args:
-            signal_name (str): полное имя аналогового сигнала.
-        Returns:
-            dict | None: словарь с 'prefix', 'section', 'suffix', если его можно разобрать, иначе None.
-        """
-        parts = signal_name.split('|')
-        if len(parts) < 2:
-            return None
-
-        signal_type_part = parts[0].strip()
-        location_section_part = parts[1].strip()
-
-        # Регулярное выражение для поиска 'LocationType-Number' в конце location_section_part
-        # Оно захватывает (все, что до)-(цифры)
-        match = re.search(r"^(.*?)-(\d+)$", location_section_part)
-        if not match:
-            # Попробуйте другой шаблон, если сам тип местоположения содержит дефисы, например, "Some-Location-Type-1"
-            # Этот шаблон ищет последний дефис, за которым следуют цифры.
-            match_alternative = re.match(r"^(.*[A-Za-z_])-(\d+)$", location_section_part)
-            if not match_alternative:
-                return None
-            location_base = match_alternative.group(1)
-            section_number_str = match_alternative.group(2)
-        else:
-            location_base = match.group(1)
-            section_number_str = match.group(2)
-
-        prefix = f"{signal_type_part} | {location_base}-"
-
-        suffix = ""
-        if len(parts) > 2:
-            suffix_parts = [p.strip() for p in parts[2:]]
-            suffix = " | " + " | ".join(suffix_parts)
-
-        return {
-            "prefix": prefix,
-            "section": section_number_str,
-            "suffix": suffix,
-            "original_name": signal_name
-        }
-
-def _rename_duplicate_analog_signals_in_lines(cfg_lines: list[str], file_path_for_log: str) -> tuple[list[str], bool, list[dict]]:
-    """
-    Определяет дубликаты имен аналоговых сигналов в предоставленных строках CFG и переименовывает их
-    путем присвоения новых, неиспользуемых номеров секций.
-    Работает только с аналоговыми сигналами.
-
-    Args:
-        cfg_lines (list[str]): содержимое файла CFG в виде списка строк.
-        file_path_for_log (str): путь к файлу для целей ведения журнала.
-
-    Returns:
-        tuple:
-            - list[str]: измененный список строк CFG.
-            - bool: True, если были внесены какие-либо изменения, иначе False.
-            - list[dict]: журнал переименованных сигналов [{'file_path', 'line_index', 'old_name', 'new_name'}].
-    """
-    modified_lines = list(cfg_lines)
-    made_changes = False
-    rename_log = []
-
-    if len(modified_lines) < 2:
-        return modified_lines, False, rename_log
-
+def _rename_duplicate_analog_signals_in_lines(cfg_lines, file_path_for_log, codes=None):
+    """Plan before writing. Keep every physical channel, including unresolved duplicates."""
+    result = list(cfg_lines)
+    log = []
     try:
-        parts = modified_lines[1].split(',')
-        analog_signals_str = parts[1].strip().upper()
-        count_analog_signals = int(re.sub(r'\D', '', analog_signals_str))
-    except (ValueError, IndexError):
-        return modified_lines, False, rename_log
-
-    analog_signals_data = []
-    current_used_section_numbers = set()
-    all_current_analog_signal_names = set()
-
-    for i in range(count_analog_signals):
-        line_idx = 2 + i
-        if line_idx >= len(modified_lines):
-            break
-
-        line_content = modified_lines[line_idx]
-        line_parts = line_content.split(',')
-        if len(line_parts) <= 1:
+        count = int(cfg_lines[1].split(",")[1].strip()[:-1])
+        fields = [line.split(",") for line in cfg_lines[2:2+count]]
+        if count != len(fields) or any(len(f) < 5 for f in fields):
+            raise ValueError("incomplete analog block")
+    except (IndexError, ValueError) as exc:
+        warnings.warn(f"{file_path_for_log}: {exc}", stacklevel=2)
+        return result, False, []
+    plan = plan_analogs([f[1:5] for f in fields], codes or {})
+    for row, parts in zip(plan, fields):
+        if row.conflict or row.reason == "residual":
+            warnings.warn(f"{file_path_for_log}: A{row.position} {row.name} "
+                          f"{row.conflict or row.reason}", stacklevel=2)
+        if (row.name, row.phase) == tuple(parts[1:3]):
             continue
+        index = row.position + 1
+        log.append(dict(file_path=file_path_for_log, line_index=index, old_name=parts[1],
+                        new_name=row.name, position=row.position, key=row.key,
+                        phase_before=parts[2], phase_after=row.phase, proposal=row.proposal,
+                        reason=row.reason, rule=VERSION))
+        parts[1:3] = row.name, row.phase
+        result[index] = ",".join(parts)
+    return result, bool(log), log
 
-        original_name = line_parts[1].strip()
-        all_current_analog_signal_names.add(original_name)
-        parsed_components = _parse_analog_signal_name_for_section(original_name)
-
-        analog_signals_data.append({
-            "line_index": line_idx,
-            "name": original_name,
-            "parsed": parsed_components
-        })
-        if parsed_components and parsed_components['section'].isdigit():
-            current_used_section_numbers.add(int(parsed_components['section']))
-
-    _warn_voltage_groups((item["name"] for item in analog_signals_data), file_path_for_log)
-
-    signals_by_name = {}
-    for data in analog_signals_data:
-        if not data['parsed']:
-            continue
-        name = data['name']
-        if name not in signals_by_name:
-            signals_by_name[name] = []
-        signals_by_name[name].append(data)
-
-    for name, instances in signals_by_name.items():
-        if len(instances) > 1:
-            if incomplete_voltages([name]) or (name.startswith("U") and phase_from_name(name) in LINE_PHASES):
-                # A duplicate phase may be a line voltage. Do not invent a bus.
-                continue
-            instances.sort(key=lambda x: x['line_index'])
-
-            # Сохраняем информацию о первом (оставляемом) экземпляре
-            first_instance_section = int(instances[0]['parsed']['section']) if instances[0]['parsed'] and instances[0]['parsed']['section'].isdigit() else None
-
-            for k in range(1, len(instances)):
-                signal_to_rename_info = instances[k]
-                parsed_parts = signal_to_rename_info['parsed']
-                original_section_of_duplicate = int(parsed_parts['section']) if parsed_parts['section'].isdigit() else -1 # -1 если не число, чтобы не совпало
-
-                chosen_section_number = None
-                new_signal_name = None
-
-                # Попытка 1: Найти существующую секцию (не оригинальную для этого дубля и не секцию первого экземпляра, если они разные)
-                # где можно разместить сигнал без создания нового дубликата.
-                # Сортируем номера секций для предсказуемого поведения.
-                sorted_existing_sections = sorted(list(current_used_section_numbers))
-
-                for target_section in sorted_existing_sections:
-                    # Не перемещаем в ту же секцию, откуда дубликат, если это не секция первого экземпляра,
-                    # и не перемещаем в секцию первого экземпляра, если это не та же самая секция, откуда дубликат.
-                    # Это условие сложное, проще: не перемещать в секцию первого экземпляра, если он там и остался.
-                    # И не перемещать в секцию, откуда мы "выселяем" дубликат, если это не секция первого экземпляра.
-                    # Главное - не создавать конфликт с УЖЕ СУЩЕСТВУЮЩИМИ сигналами в target_section.
-
-                    # Если мы пытаемся переназначить сигнал, который был в той же секции, что и первый (оставленный)
-                    # экземпляр, то мы не можем использовать эту секцию снова для этого же типа сигнала.
-                    # Пропускаем секцию, если она является секцией первого (оставленного) экземпляра *этого же имени*
-                    if first_instance_section is not None and target_section == first_instance_section:
-                        # Проверяем, не пытаемся ли мы создать дубликат с первым экземпляром
-                        potential_check_name_against_first = f"{parsed_parts['prefix']}{target_section}{parsed_parts['suffix']}"
-                        if potential_check_name_against_first == instances[0]['name']: # Сравниваем с именем первого экземпляра
-                            continue # Нельзя, создаст дубликат с первым экземпляром
-
-                    potential_new_name_in_existing_section = f"{parsed_parts['prefix']}{target_section}{parsed_parts['suffix']}"
-
-                    # Проверяем, существует ли УЖЕ такое имя в файле (после предыдущих переименований на этом шаге)
-                    # или оно было изначально. all_current_analog_signal_names содержит начальные имена.
-                    # Для проверки текущего состояния нужен более динамический список, либо просто проверка по modified_lines.
-                    # Проще всего будет проверять по текущему состоянию modified_lines.
-
-                    is_slot_free = True
-                    temp_all_names_in_modified_lines = set()
-                    for line_idx_check in range(2, 2 + count_analog_signals):
-                        if line_idx_check >= len(modified_lines): break
-                        cfg_line_parts_check = modified_lines[line_idx_check].split(',')
-                        if len(cfg_line_parts_check) > 1:
-                            temp_all_names_in_modified_lines.add(cfg_line_parts_check[1].strip())
-
-                    if potential_new_name_in_existing_section in temp_all_names_in_modified_lines:
-                        is_slot_free = False
-
-                    if is_slot_free:
-                        chosen_section_number = target_section
-                        new_signal_name = potential_new_name_in_existing_section
-                        break # Нашли подходящую существующую секцию
-
-                # Попытка 2: Если не нашли места в существующих, создаем новую секцию
-                if chosen_section_number is None:
-                    new_section_candidate = 1
-                    while new_section_candidate in current_used_section_numbers:
-                        new_section_candidate += 1
-                    chosen_section_number = new_section_candidate
-                    new_signal_name = f"{parsed_parts['prefix']}{chosen_section_number}{parsed_parts['suffix']}"
-
-                # Обновляем строку и логи
-                line_idx_to_change = signal_to_rename_info['line_index']
-                cfg_line_parts = modified_lines[line_idx_to_change].split(',')
-                cfg_line_parts[1] = new_signal_name
-                modified_lines[line_idx_to_change] = ",".join(cfg_line_parts)
-
-                made_changes = True
-                current_used_section_numbers.add(chosen_section_number) # Добавляем новую или подтверждаем использование существующей
-                # Если имя было изменено, его нужно обновить и в all_current_analog_signal_names для последующих проверок (если нужно)
-                # Но проще пересобирать temp_all_names_in_modified_lines на каждой итерации, как сделано выше.
-
-                rename_log.append({
-                    'file_path': file_path_for_log,
-                    'line_index': line_idx_to_change,
-                    'old_name': signal_to_rename_info['name'],
-                    'new_name': new_signal_name
-                })
-
-    return modified_lines, made_changes, rename_log
 
 def find_duplicate_signal_names_in_cfg(
                                        source_dir: str,
@@ -713,7 +495,7 @@ def find_duplicate_signal_names_in_cfg(
 
                 for enc in encodings_to_try:
                     try:
-                        with open(file_path, 'r', encoding=enc) as f:
+                        with open(file_path, 'r', encoding=enc, newline="") as f:
                             file_content_lines = f.readlines()
                         used_encoding = enc
                         break
@@ -759,7 +541,7 @@ def find_duplicate_signal_names_in_cfg(
 
                     if made_changes_flag:
                         try:
-                            with open(file_path, 'w', encoding=used_encoding) as f_write:
+                            with open(file_path, 'w', encoding=used_encoding, newline="") as f_write:
                                 f_write.writelines(modified_lines)
                             all_renaming_actions_log.extend(current_file_rename_log)
                         except IOError as e:
@@ -796,7 +578,7 @@ def find_duplicate_signal_names_in_cfg(
             os.makedirs(os.path.dirname(rename_log_full_path), exist_ok=True)
 
             with open(rename_log_full_path, 'w', newline='', encoding='utf-8') as csvfile_rename:
-                fieldnames_rename = ['file_path', 'line_index', 'old_name', 'new_name']
+                fieldnames_rename = list(all_renaming_actions_log[0])
                 writer_rename = csv.DictWriter(csvfile_rename, fieldnames=fieldnames_rename)
                 writer_rename.writeheader()
                 writer_rename.writerows(all_renaming_actions_log)

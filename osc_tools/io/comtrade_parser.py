@@ -2,6 +2,7 @@ import polars as pl
 import numpy as np
 import os
 import json
+import re
 from tqdm import tqdm
 
 
@@ -32,7 +33,7 @@ class ComtradeParser():
         self.csv_path = csv_path
         self.readComtrade = ReadComtrade()
         self.unread_files = set()
-        self.uses_buses = uses_buses # 12 - межсекционный, никак не учитывается, при его добавлении требуется скорректировать проверку дискреции
+        self.uses_buses = uses_buses
         # пока все сохранено, подумайте, как их удобнее задавать
         # TODO: по используемым переменным - добавить усечение сигналов из массивов.
         self.uses_CT_B, self.uses_CT_zero = True, True
@@ -67,7 +68,7 @@ class ComtradeParser():
                 self.check_columns(raw_df)
                 if not raw_df.is_empty():
                     # raw_df = raw_df.reset_index() # Not needed in Polars
-                    buses_df = self.split_buses(raw_df, file)
+                    buses_df = self.split_buses(raw_df, file, raw_date)
 
                     frequency = raw_date.cfg.frequency
                     samples_rate = raw_date.cfg.sample_rates[0][0]
@@ -134,7 +135,7 @@ class ComtradeParser():
                     continue
                     
                 if not raw_df.is_empty():
-                    buses_df = self.split_buses_for_PDR(raw_df, file)
+                    buses_df = self.split_buses_for_PDR(raw_df, file, raw_date)
                     
                     if buses_df is None:
                         if is_print_error:
@@ -204,7 +205,7 @@ class ComtradeParser():
                             print(f"Предупреждение: В {filename_without_ext} нормализацию провести нельзя, значения не используем.")
                         continue
                         
-                    buses_df = self.split_buses(raw_df, file) # Использовать общий split_buses согласно вашему комментарию
+                    buses_df = self.split_buses(raw_df, file, raw_date) # Использовать общий split_buses согласно вашему комментарию
                     processed_bus_dfs = []
                     
                     unique_files = buses_df['file_name'].unique().to_list()
@@ -283,7 +284,7 @@ class ComtradeParser():
                 return None
 
             # 2. Фазные токи: IA и IC копируются напрямую, если столбцы присутствуют
-            if not ("IA" in group_df.columns) or not ("IC" in group_df.columns):
+            if row0.get("IA") is None or row0.get("IC") is None:
                 if is_print_error:
                     print(f"Предупреждение: фазные токи A/C не найдены в {file_name}.")
                 return None
@@ -307,7 +308,7 @@ class ComtradeParser():
             if is_check_PDR:
                 if "rPDR PS" in group_df.columns and row0.get("rPDR PS") is not None:
                     group_df = group_df.with_columns(pl.col("rPDR PS").alias("PDR_proc"))
-                elif all(col in group_df.columns for col in pdr_phase_names):
+                elif all(row0.get(col) is not None for col in pdr_phase_names):
                     # Векторная проверка для каждой строки: если все столбцы pdr_phase_names существуют и равны 1, то PDR = 1, иначе 0.
                     expr = pl.lit(True)
                     for col in pdr_phase_names:
@@ -368,76 +369,58 @@ class ComtradeParser():
             pd.DataFrame: DataFrame файла comtrade.
         """
         dataset_df = pl.DataFrame()
-        _, raw_df = self.readComtrade.read_comtrade(file_path)
+        record, raw_df = self.readComtrade.read_comtrade(file_path)
         self.check_columns(raw_df)
         if not raw_df.is_empty():
             # raw_df = raw_df.reset_index()
-            dataset_df = self.split_buses(raw_df, file_name)
+            dataset_df = self.split_buses(raw_df, file_name, record)
 
         return dataset_df
     
-    def split_buses(self, raw_df, file_name):
-        """Реализовано только для шины 1 и шины 2"""
-        # TODO: Подумайте/рассмотрите обработку случаев, когда имена сигналов совпадают. Это недостатки стандартизации имен
-        # Это может происходить часто. Для случаев "U | BusBar-1 | phase: A" и подобных, это часто разделение на
-        # BusBar / CableLine.
-        # Для токов - иногда это разделение на секции
-        # English:
-        # Think about/consider handling cases where the names of the signals are the same. These are flaws in the standardization of names
-        # This can happen often. For cases of "U|BusBar-1 | phase: A" and similar, this is often a division into
-        # BusBar / CableLine.
-        # For currents - sometimes it is divided into sections
-        
-        buses_dfs = []
-        buses_cols = dict()
-        raw_cols = set(raw_df.columns)
-        for bus, cols in self.analog_names_dict.items():
-            cols = raw_cols.intersection(cols)
-            for i_bus in self.uses_buses:
-                if bus[-1] == i_bus or bus[-2] == i_bus:
-                    ml_all = self.get_ml_signals(i_bus)
-                    raw_ml = raw_cols.intersection(ml_all)
-                    cols = cols.union(raw_ml)
-            if cols:
-                buses_cols[bus] = cols
-        for bus, columns in buses_cols.items():
-            bus_df = raw_df.select(list(columns))
-            bus_df = bus_df.with_columns(pl.lit(file_name[:-4] + "_" + bus).alias('file_name'))
-            bus_df = self.rename_bus_columns(bus_df)
-            buses_dfs.append(bus_df)
-            
-        if buses_dfs:
-            return pl.concat(buses_dfs, how="diagonal")
-        else:
-            return pl.DataFrame()
-    
-    def split_buses_for_PDR(self, raw_df, file_name):
-        """Реализовано только для шины 1 и шины 2"""
-        buses_dfs = []
-        buses_cols = dict()
-        raw_cols = set(raw_df.columns)
-        for bus, cols in self.analog_names_dict.items():
-            cols = raw_cols.intersection(cols)
-            for i_bus in self.uses_buses:
-                if bus[-1] == i_bus or bus[-2] == i_bus:
-                    # TODO: подумайте о том, что можно использовать любой другой дискретный сигнал, а не только PDR
-                    # и такой генератор (get_PDR_signals) является временным решением в перечислении аналоговых сигналов
-                    ml_all = self.get_PDR_signals(i_bus)
-                    raw_ml = raw_cols.intersection(ml_all)
-                    cols = cols.union(raw_ml)
-            if cols:
-                buses_cols[bus] = cols    
-        
-        for bus, columns in buses_cols.items():
-            bus_df = raw_df.select(list(columns))
-            bus_df = bus_df.with_columns(pl.lit(file_name[:-4] + "_" + bus).alias('file_name'))
-            bus_df = self.rename_bus_columns(bus_df, is_use_ML=False, is_use_discrete=True)
-            buses_dfs.append(bus_df)
-            
-        if buses_dfs:
-            return pl.concat(buses_dfs, how="diagonal")
-        else:
-            return pl.DataFrame()
+    def split_buses(self, raw_df, file_name, record=None):
+        return self._split_sections(raw_df, file_name, record, pdr=False)
+
+    def split_buses_for_PDR(self, raw_df, file_name, record=None):
+        return self._split_sections(raw_df, file_name, record, pdr=True)
+
+    def _split_sections(self, raw_df, file_name, record, *, pdr):
+        """Keep physical analog duplicates using the reader's position map only."""
+        groups = dict(self.analog_names_dict)
+        aliases = {column: column for column in raw_df.columns}
+        if hasattr(record, "dataframe_channel_map"):
+            for (kind, pos), column in record.dataframe_channel_map().items():
+                if kind == "A" and column in aliases:
+                    aliases[column] = record.analog_channel_ids[pos-1]
+        # Normalize separators for lookup only. Never run the raw dictionary again.
+        for column, name in aliases.items():
+            if re.fullmatch(r"\s*[IU]\s*\|\s*(?:Bus|BusBar|CableLine)-\d+\s*\|\s*phase:\s*[ABCN]{1,2}\s*", name):
+                aliases[column] = re.sub(r"\s*:\s*", ": ", re.sub(r"\s*\|\s*", " | ", name.strip()))
+        # The distributed JSON has no common section. Keep it separate from 1 and 2.
+        common = {name for name in aliases.values() if re.fullmatch(
+            r"(?:I \| Bus-0 \| phase: [ABCN]|U \| (?:CableLine|BusBar)-0 \| phase: (?:AB|BC|CA|[ABCN]))", name)}
+        if common:
+            groups["Bus 0"] = common.union(groups.get("Bus 0", ()))
+        frames = []
+        for bus, names in groups.items():
+            labels = set()
+            match = re.fullmatch(r"Bus (\d+)", bus)
+            if match and match[1] in self.uses_buses:
+                labels = self.get_PDR_signals(match[1]) if pdr else self.get_ml_signals(match[1])
+            columns = [c for c in raw_df.columns if aliases.get(c, c) in names or c in labels]
+            if not columns:
+                continue
+            lookup = {}
+            occupied = set(columns)
+            for c in columns:
+                if aliases[c] in names and aliases[c] not in occupied:
+                    lookup[c] = aliases[c]
+                    occupied.add(aliases[c])
+            section = raw_df.select(columns).rename(lookup).with_columns(
+                pl.lit(file_name[:-4] + "_" + bus).alias("file_name"))
+            # Extra channels retain the unique technical column from dataframe_channel_map.
+            frames.append(self.rename_bus_columns(section, is_use_ML=not pdr, is_use_discrete=pdr,
+                                                   analog_names=names))
+        return pl.concat(frames, how="diagonal") if frames else pl.DataFrame()
 
     def get_bus_names(self, analog=True, discrete=False):
         """
@@ -493,7 +476,7 @@ class ComtradeParser():
                                  'Mlsignal_2_3': 'MLsignal_2_3'}
         return raw_df.rename(raw_columns_to_rename)
 
-    def rename_bus_columns(self, bus_df, is_use_ML = True, is_use_discrete = False):
+    def rename_bus_columns(self, bus_df, is_use_ML=True, is_use_discrete=False, analog_names=None):
         """
         Эта функция переименовывает столбцы в DataFrame шины.
 
@@ -514,7 +497,8 @@ class ComtradeParser():
                     bus_columns_to_rename[signal] = new_name
         
         # Генерируем переименование для аналоговых сигналов
-        for bus, names in self.analog_names_dict.items():
+        groups = self.analog_names_dict.values() if analog_names is None else (analog_names,)
+        for names in groups:
             for name in names:
                 if 'I | Bus' in name:
                     phase = name.split(': ')[-1]
@@ -551,7 +535,7 @@ class ComtradeParser():
                    
         # TODO: сигналы I_raw, U_raw, I|dif-1, I | braking-1 не учитываются
 
-        return bus_df.rename(bus_columns_to_rename)
+        return bus_df.rename({c: bus_columns_to_rename[c] for c in bus_df.columns if c in bus_columns_to_rename})
     
     def check_columns(self, raw_df):
         """проверка на наличие неизвестных столбцов (только логирование, без выброса исключений)"""

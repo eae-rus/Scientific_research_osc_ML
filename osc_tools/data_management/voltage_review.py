@@ -28,7 +28,9 @@ def ordered_input_voltages(source):
     """
     if len(source) == 8:
         slots = (4, 5, 6, 8)
-        if ([source[i - 1][0].replace(" ", "") for i in slots] == ["VoltageUL12", "VoltageUL23"] * 2
+        if ([source[i][0].replace(" ", "") for i in (0, 1, 2, 6)] == ["CurrentIL1", "CurrentIL2", "CurrentIL3", "CurrentIo"]
+                and all(source[i][3].strip() in ("A", "А") for i in (0, 1, 2, 6))
+                and [source[i - 1][0].replace(" ", "") for i in slots] == ["VoltageUL12", "VoltageUL23"] * 2
                 and all(source[i - 1][3].strip() in ("V", "В", "kV", "кВ") for i in slots)):
             return {pos: f"U | BusBar-{j // 2 + 1} | phase: {LINE_PHASES[j % 2]}"
                     for j, pos in enumerate(slots)}
@@ -38,7 +40,9 @@ def ordered_input_voltages(source):
         block = source[start:start + 8]
         for offset, kind in ((0, "U"), (4, "I")):
             for j, phase in enumerate("ABC"):
-                if block[offset + j][0].strip() != f"{kind}{phase}.сш{section}":
+                channel = block[offset + j]
+                units = ("В", "V", "кВ", "kV") if kind == "U" else ("А", "A", "кА", "kA")
+                if channel[0].strip() != f"{kind}{phase}.сш{section}" or channel[3].strip() not in units:
                     return {}
         if not block[3][0].strip().startswith("Резерв"):
             return {}
@@ -64,8 +68,9 @@ def source_voltage_names(source, positions):
         match = _SOURCE_U.fullmatch(name.strip())
         if not match:
             continue
-        if unit not in ("V", "В", "B", "kV", "кВ"):
+        if unit.strip() not in ("V", "В", "B", "kV", "кВ"):
             return {}
+        phase = phase.strip()
         suffix = match[3]
         if suffix == "н-к" or phase in ("н-к", "н-"):
             if phase not in ("н-к", "н-") or suffix not in (None, "н-к"):
@@ -80,6 +85,8 @@ def source_voltage_names(source, positions):
         bus = groups[section, False]
         cable = groups[section, True]
         if [ph for _, ph in bus] not in (list("ABC"), list("ABCN")):
+            continue
+        if any(len(g) >= 3 and g[2][0] != g[0][0]+2 for g in (bus, cable)):
             continue
         phases = "".join(ph for _, ph in cable)
         labels = {"A": LINE_PHASES[:1], "B": LINE_PHASES[:1], "AC": LINE_PHASES[:2],
@@ -112,61 +119,64 @@ def incomplete_voltages(names):
     return {place: phases for place, phases in groups.items() if sorted(phases) != list("ABC")}
 
 
+def residual_labels(group):
+    """Group contains (position, phase) in original order. Never compact an ABC window."""
+    singles = [(r, p) for r, p in group if p in ("A", "B", "C")]
+    protected = set()
+    for i in range(len(singles)-2):
+        triple = singles[i:i+3]
+        if triple[-1][0] - triple[0][0] != 2:
+            continue
+        if "".join(p for _, p in triple) == "ABC":
+            protected.update(r for r, _ in triple)
+    rest = [(r, p) for r, p in singles if r not in protected]
+    if not rest:
+        return {}, ""
+    occupied = {p for _, p in group if len(p) == 2}
+    issue = ""
+    if len(rest) > 3:
+        issue = "overflow"
+    elif len({p for _, p in rest}) == 3:
+        issue = "phase_order"
+    elif not protected and rest[-1][0] - rest[0][0] != len(rest)-1:
+        issue = "input_boundary"
+    elif not protected and group[0][1] == "N" and len(rest) == 2:
+        # N A B is also a known shifted L1-N/L2-N/L3-N export. Require source evidence.
+        issue = "input_boundary"
+    elif occupied.intersection(LINE_PHASES[:len(rest)]):
+        issue = "occupied"
+    if issue:
+        return {}, issue
+    return {pos: label for (pos, _), label in zip(rest, LINE_PHASES)}, ""
+
+
+def possible_alias(groups):
+    return any((kind, alias) in groups and (kind, section) in groups
+               for kind in ("BusBar", "CableLine")
+               for alias, section in (("3", "1"), ("4", "2")))
+
+
 def voltage_corrections(channels):
-    """Propose simultaneous replacements by analog position for reviewed layouts.
-
-    Supply the entire voltage block in CFG order. Never infer a section from
-    amplitude or assign a free cable belonging to a different section.
-    """
-    rows = []
-    buses = defaultdict(list)
-    occupied = set()
-    for pos, name in channels:
-        match = _VOLTAGE.fullmatch(name.strip())
-        if not match:
-            if name.strip().startswith("U"):
-                return {}
-            continue
-        kind, section, phase = match.groups()
-        rows.append((pos, kind, section, phase))
-        if kind == "CableLine":
-            occupied.add(section)
-        else:
-            buses[section].append((pos, phase))
-
-    layout = [row[1:] for row in rows]
+    """Name-only preview. Preserve source coordinates and never infer a new location."""
+    groups = defaultdict(list)
+    names = {}
     changes = {}
-    for pos, kind, section, phase in rows:
-        if phase in _LINE_NAMES and (kind, section, _LINE_NAMES[phase]) not in layout:
-            changes[pos] = f"U | {kind}-{section} | phase: {_LINE_NAMES[phase]}"
-    paired = [(kind, section, phase) for section in ("1", "2")
-              for kind, phases in (("BusBar", "ABCN"), ("CableLine", "A"))
-              for phase in phases]
-    if layout == paired:
-        for pos, kind, section, _ in rows:
-            if kind == "CableLine":
-                changes[pos] = f"U | CableLine-{section} | phase: AB"
-
-    for section, group in buses.items():
-        if section in occupied:
-            continue
-        phases = sorted(ph for _, ph in group if ph != "N" and len(ph) == 1)
-        lines = [(pos, _LINE_NAMES.get(ph, ph)) for pos, ph in group if len(ph) == 2]
-        if phases != list("ABC") or len(set(ph for _, ph in lines)) != len(lines):
-            continue
-        for pos, ph in lines:
-            changes[pos] = f"U | CableLine-{section} | phase: {ph}"
-        if lines or section not in ("1", "2"):
-            continue
-        alias = str(int(section) + 2)
-        single = buses.get(alias, [])
-        if len(single) != 1 or single[0][1] != "A":
-            continue
-        start = single[0][0] - 1
-        if [(pos, ph) for pos, ph in group if ph != "N"] == [
-                (start, "A"), (start + 2, "B"), (start + 3, "C")]:
-            changes[start] = f"U | CableLine-{section} | phase: AB"
-            changes[start + 1] = f"U | BusBar-{section} | phase: A"
+    for pos, name in channels:
+        if pos < 1 or (names and pos <= next(reversed(names))):
+            raise ValueError("invalid analog position")
+        names[pos] = name
+        normalized = voltage_name(name.strip())
+        match = _VOLTAGE.fullmatch(normalized)
+        if match:
+            groups[match[1], match[2]].append((pos, match[3]))
+            if normalized != name.strip():
+                changes[pos] = normalized
+    if possible_alias(groups):
+        return changes
+    for group in groups.values():
+        labels, _ = residual_labels(group)
+        for pos, label in labels.items():
+            changes[pos] = names[pos].strip()[:-1] + label
     return changes
 
 
