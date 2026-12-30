@@ -20,7 +20,6 @@ import polars as pl
 import numpy as np
 from pathlib import Path
 from typing import List, Optional, Dict, Tuple
-from sklearn.model_selection import train_test_split
 from tqdm import tqdm
 
 from osc_tools.ml.labels import clean_labels, add_base_labels, get_target_columns, get_ml_columns
@@ -116,6 +115,8 @@ class DatasetManager:
 
         df = pl.read_csv(main_path, infer_schema_length=50000, null_values=["NA", "nan", "null", ""])
         
+        from sklearn.model_selection import train_test_split
+
         # Разбиваем по уникальным файлам
         unique_files = df['file_name'].unique().to_list()
         train_files, test_files = train_test_split(
