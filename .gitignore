@@ -30,6 +30,10 @@ pytest_log_*.txt
 .matplotlib_cache/
 
 # IDE and environment files
+/.venv/
+/venv/
+/.env
+/.env.local
 .vscode/
 .idea/
 *.pyc

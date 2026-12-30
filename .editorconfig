@@ -1,0 +1,8 @@
+root = true
+
+# Только Python. Форматы приборов и исходные научные материалы сохраняют свои настройки.
+[*.py]
+charset = utf-8
+indent_style = space
+indent_size = 4
+insert_final_newline = true
