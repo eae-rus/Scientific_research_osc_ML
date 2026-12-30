@@ -1,0 +1,231 @@
+"""Private, lossless-by-position CSV exports from explicit named pairs."""
+
+import csv
+import json
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from osc_tools.core.channels import channel_map
+
+from .cfg import parse_cfg, validate_projection
+from .comtrade_pair import _read_pair, inspect_dat
+
+
+def read_signals(
+    cfg_bytes, dat, encoding, *, rows=None, projection=None, original=None
+):
+    cfg = parse_cfg(cfg_bytes, encoding, sequential=False)
+    if projection is not None:
+        _verify_projection(cfg, projection, original)
+    if rows is not None:
+        _validate_rows(cfg, rows, projection)
+    clock = inspect_dat(cfg, dat)
+    rec = _read_pair(cfg, dat)
+    if rec.total_samples != clock["samples"]:
+        raise ValueError("reader sample mismatch")
+    return rec
+
+
+def columns_for(rows):
+    return channel_map(
+        *(
+            [r["final"].strip() for r in rows if r["kind"] == kind]
+            for kind in ("A", "D")
+        ),
+        reserved_names={"version"},
+    )
+
+
+def pair_record(path, version, *, encoding="utf-8-sig", original=None, positions=None):
+    """Describe a full pair or a verified analog projection of an original CFG."""
+    path = Path(path).resolve(strict=True)
+    cfg = path.read_bytes()
+    parsed = parse_cfg(cfg, encoding, sequential=False)
+    projection = None
+    if original is not None:
+        original = Path(original).resolve(strict=True)
+        raw = original.read_bytes()
+        projection = {
+            "path": str(original),
+            "sha256": sha256(raw).hexdigest(),
+            "positions": list(positions) if positions is not None else None,
+        }
+        _verify_projection(
+            parsed, projection, parse_cfg(raw, encoding, sequential=False)
+        )
+    elif positions is not None:
+        raise ValueError("projection needs original CFG")
+    rows = list(_channel_rows(parsed, projection))
+    result = {
+        "version": version,
+        "output": str(path),
+        "encoding": encoding,
+        "rows": rows,
+        "cfg_hash": sha256(cfg).hexdigest(),
+        "dat_hash": sha256(path.with_suffix(".dat").read_bytes()).hexdigest(),
+    }
+    if projection is not None:
+        result["projection"] = projection
+    return result
+
+
+def _fields(cfg):
+    return [
+        line.rstrip("\r\n").split(",")
+        for line in cfg.lines[2 : 2 + cfg.analog + cfg.digital]
+    ]
+
+
+def _verify_projection(cfg, projection, full):
+    validate_projection(
+        _fields(cfg), cfg.analog, _fields(full), full.analog, projection["positions"]
+    )
+
+
+def _channel_rows(cfg, projection=None):
+    for i, fields in enumerate(_fields(cfg)):
+        kind, pos = ("A", i + 1) if i < cfg.analog else ("D", i - cfg.analog + 1)
+        yield {
+            "kind": kind,
+            "position": pos,
+            "source_position": projection["positions"][i]
+            if projection and kind == "A"
+            else pos,
+            "number": fields[0],
+            "final": fields[1],
+            "ps": fields[12].strip() if len(fields) == 13 else "",
+        }
+
+
+def _validate_rows(cfg, rows, projection):
+    if cfg.analog + cfg.digital != len(rows):
+        raise ValueError("incomplete channel map")
+    for fields, row in zip(_channel_rows(cfg, projection), rows, strict=True):
+        if any(row.get(key) != value for key, value in fields.items()):
+            raise ValueError("channel map differs from named pair")
+
+
+def _original_cfg(item):
+    projection = item["projection"]
+    raw = Path(projection["path"]).read_bytes()
+    if sha256(raw).hexdigest() != projection["sha256"]:
+        raise ValueError("original CFG changed")
+    return parse_cfg(raw, item["encoding"], sequential=False)
+
+
+def _projected_rows(item, original):
+    """Keep original order and suffixes, even after removal of an earlier duplicate."""
+    by_source = {(r["kind"], r["source_position"]): r for r in item["rows"]}
+    rows = []
+    for source in _channel_rows(original):
+        key = source["kind"], source["position"]
+        row = by_source.get(key, dict(source, position=None))
+        rows.append(dict(row, source_number=source["number"]))
+    return rows
+
+
+def export_csv(records, destination, *, exclusions=None):
+    """Write samples plus an inclusion ledger. Exclusions map physical keys to reasons."""
+    destination = Path(destination)
+    records = list(records)
+    exclusions = dict(exclusions or {})
+    if not records or destination.exists() or destination.is_symlink():
+        raise ValueError("expected records and a new destination")
+    if any(
+        not isinstance(reason, str) or not reason.strip()
+        for reason in exclusions.values()
+    ):
+        raise ValueError("missing exclusion reason")
+    header = dict.fromkeys(["version", "Time"])
+    ledger = []
+    selected = {}
+    originals = {}
+    for item in records:
+        version = item["version"]
+        if not isinstance(version, str) or not version.strip() or version in selected:
+            raise ValueError("missing or repeated version")
+        keep = selected[version] = {}
+        projection = item.get("projection")
+        if projection is not None:
+            original = _original_cfg(item)
+            originals[version] = original
+            rows = _projected_rows(item, original)
+        else:
+            rows = item["rows"]
+        columns = columns_for(rows)
+        seen = set()
+        for row in rows:
+            pos = row["source_position"]
+            key = version, row["kind"], pos
+            if type(pos) is not int or pos < 1 or key in seen:
+                raise ValueError("invalid source position")
+            seen.add(key)
+            coord = row["kind"], row["position"]
+            source = row["kind"], pos
+            if source not in columns:
+                raise ValueError("invalid channel map coordinate")
+            column = columns[source]
+            reason = (
+                "absent from projection"
+                if projection and row["position"] is None
+                else exclusions.pop(key, "")
+            )
+            ledger.append(
+                dict(
+                    row,
+                    version=version,
+                    column=column,
+                    included=not reason,
+                    exclusion=reason,
+                )
+            )
+            if not reason:
+                keep[column] = coord
+                header[column] = None
+    if exclusions:
+        raise ValueError("unknown exclusion")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=destination.parent) as tmp:
+        folder = Path(tmp) / "csv"
+        folder.mkdir()
+        with (folder / "samples.csv").open("x", newline="", encoding="utf8") as out:
+            writer = csv.writer(out)
+            writer.writerow(header)
+            signal_names = list(header)[2:]
+            for item in records:
+                path = Path(item["output"])
+                cfg, dat = path.read_bytes(), path.with_suffix(".dat").read_bytes()
+                if (sha256(cfg).hexdigest(), sha256(dat).hexdigest()) != (
+                    item["cfg_hash"],
+                    item["dat_hash"],
+                ):
+                    raise ValueError("named pair changed")
+                rec = read_signals(
+                    cfg,
+                    dat,
+                    item["encoding"],
+                    rows=item["rows"],
+                    projection=item.get("projection"),
+                    original=originals.get(item["version"]),
+                )
+                version = item["version"]
+                arrays = {}
+                for name, (kind, pos) in selected[version].items():
+                    arrays[name] = (rec.analog if kind == "A" else rec.status)[pos - 1]
+                signals = [arrays.get(name) for name in signal_names]
+                for i, time in enumerate(rec.time):
+                    writer.writerow(
+                        [
+                            version,
+                            time,
+                            *(a[i] if a is not None else "" for a in signals),
+                        ]
+                    )
+        with (folder / "positions.jsonl").open("x", encoding="utf8") as out:
+            for entry in ledger:
+                print(json.dumps(entry, ensure_ascii=False), file=out)
+        if destination.exists() or destination.is_symlink():
+            raise FileExistsError(destination)
+        folder.rename(destination)
+    return ledger

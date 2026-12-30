@@ -504,19 +504,8 @@ class EmptyOscFilter:
         К дубликатам добавляет суффикс _dupN.
         Например: ['A', 'B', 'A'] -> ['A', 'B', 'A_dup1']
         """
-        reserved = set(name_list)
-        counts = {} if time_column is None else {time_column: 0}
-        new_names = []
-        for name in name_list:
-            if name not in counts:
-                counts[name] = 0
-                new_names.append(name)
-            else:
-                counts[name] += 1
-                while f"{name}_dup{counts[name]}" in reserved:
-                    counts[name] += 1
-                new_names.append(f"{name}_dup{counts[name]}")
-        return new_names
+        from osc_tools.core.channels import channel_map
+        return list(channel_map(name_list, time=time_column, style="filter").values())
 
 if __name__ == '__main__':
 # --- Пример конфигурации ---

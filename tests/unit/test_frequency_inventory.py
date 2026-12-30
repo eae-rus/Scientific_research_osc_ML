@@ -58,15 +58,13 @@ def test_trigger_and_different_cfg_under_one_dat(records):
 
 
 def test_002_stages_only_verified_copies(records, tmp_path):
-    notebook = Path(__file__).resolve().parents[2] / "notebooks/002_run_processing_oscillograms_guide.ipynb"
-    cells = json.loads(notebook.read_text(encoding="utf8"))["cells"]
-    scope = {"project_root": str(tmp_path)}
+    from osc_tools.data_management.pipeline import run_002
     before = {p: p.read_bytes() for p in records.iterdir()}
-    for i in (2, 4, 6, 8):
-        if i == 4:
-            scope["input_dir"] = str(records)
-        exec("".join(cells[i]["source"]), scope)
-    assert len(list(scope["work"].rglob("record.cfg"))) == 1
+    work = tmp_path / "work"
+    plan = run_002(records, ({}, {}))
+    assert not work.exists() and len(plan["records"]) == 1
+    run_002(records, ({}, {}), destination=work)
+    assert len(list(work.rglob("record.cfg"))) == 1
     assert before == {p: p.read_bytes() for p in records.iterdir()}
 
 

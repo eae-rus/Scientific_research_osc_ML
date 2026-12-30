@@ -1,5 +1,4 @@
 """M0 contracts. Legacy corruption is evidence, never a target for new code."""
-import ast
 import json
 from pathlib import Path
 import subprocess
@@ -27,12 +26,8 @@ def pair(root, rows=(ROW,)):
 
 
 def notebook_rules():
-    notebook = ROOT / "notebooks/002_run_processing_oscillograms_guide.ipynb"
-    cell = json.loads(notebook.read_text(encoding="utf8"))["cells"][20]
-    tree = ast.parse("".join(cell["source"]))
-    return next(ast.literal_eval(node.value) for node in tree.body
-                if isinstance(node, ast.Assign)
-                and ast.unparse(node.targets[0]) == "replacement_rules")
+    # Frozen historical M0 cascade. Never run it in 002.
+    return [('кA', 'kA'), ('кB', 'kV'), ('н-', 'N'), ('Nк', 'N'), ('н - к', 'N'), ('N (ф)', 'N'), ('ттнп', 'N'), ('Рђ', ' '), ('лалј', 'C')]
 
 
 def test_cell21_cascade(tmp_path):

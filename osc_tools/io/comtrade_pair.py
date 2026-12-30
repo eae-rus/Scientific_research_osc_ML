@@ -2,7 +2,6 @@
 
 Reports contain original timestamps and must stay private. No dataset publication.
 """
-from dataclasses import dataclass
 from datetime import datetime, timedelta
 from decimal import Decimal
 from fractions import Fraction
@@ -18,11 +17,7 @@ import numpy as np
 
 from osc_tools.core.comtrade_custom import Comtrade
 from .inventory import system_path
-
-
-def _require(ok, reason):
-    if not ok:
-        raise ValueError(reason)
+from .cfg import Configuration as Configuration, parse_cfg as parse_cfg, _require, _number
 
 
 def split_cff(raw: bytes) -> dict[str, bytes]:
@@ -59,106 +54,6 @@ def split_cff(raw: bytes) -> dict[str, bytes]:
     return parts
 
 
-def _number(value):
-    _require(re.fullmatch(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?", value),
-             "invalid numeric field")
-    result = float(value)
-    _require(np.isfinite(result), "nonfinite field")
-    return result
-
-
-def _timestamp(line, revision):
-    date, time = map(str.strip, line.split(","))
-    whole, fraction = time.split(".")
-    _require(re.fullmatch(r"[0-9]{1,9}", fraction), "invalid timestamp precision")
-    precision = 9 if len(fraction) > 6 else 6
-    _require(precision == 6 or revision == "2013", "unsupported timestamp precision")
-    pattern = "%m/%d/%Y" if revision == "1991" else "%d/%m/%Y"
-    dt = datetime.strptime(date + " " + whole, pattern + " %H:%M:%S")
-    delta = dt - datetime.min
-    return ((delta.days * 86400 + delta.seconds) * 10**9 + int(fraction.ljust(9, "0")), precision)
-
-
-@dataclass(frozen=True)
-class Configuration:
-    lines: tuple[str, ...]
-    encoding: str
-    revision: str
-    analog: int
-    digital: int
-    network: float
-    sections: int
-    rates: tuple[tuple[float, int], ...]
-    start_row: int
-    delay_ns: int
-    precision: int
-    kind: str
-    multiplier: float
-
-
-def parse_cfg(raw, encoding="utf-8-sig", *, cff=False):
-    lines = tuple(raw.decode(encoding).splitlines(keepends=True))
-    if cff and lines and lines[-1] in ("\n", "\r\n"):
-        lines = lines[:-1]
-
-    def fields(index):
-        _require(index < len(lines), "truncated CFG")
-        return [s.strip() for s in lines[index].split(",")]
-
-    head = fields(0)
-    _require(len(head) in (2, 3), "ambiguous header")
-    revision = head[2] if len(head) == 3 else "1991"
-    _require(revision in ("1991", "1999", "2013"), "unknown revision")
-    total, analog, digital = fields(1)
-    _require(analog.endswith("A") and digital.endswith("D"), "invalid channel types")
-    a, d = int(analog[:-1]), int(digital[:-1])
-    _require(min(a, d) >= 0 and a+d == int(total) > 0, "invalid counts")
-    for offset, count, width in ((2, a, 10 if revision == "1991" else 13),
-                                 (2+a, d, 3 if revision == "1991" else 5)):
-        for i in range(count):
-            row = fields(offset+i)
-            _require(len(row) == width and int(row[0]) == i+1, "invalid channel row")
-            if offset+i < 2+a:
-                for number in row[5:12]:
-                    _number(number)
-                _require(width == 10 or row[12].upper() in ("P", "S"), "invalid P/S")
-            else:
-                _require(row[-1] in ("0", "1"), "invalid normal state")
-    cursor = 2+a+d
-    network = _number(fields(cursor)[0])
-    _require(network > 0 and len(fields(cursor)) == 1, "bad frequency")
-    sections = int(lines[cursor+1]) if cursor+1 < len(lines) else -1
-    _require(sections >= 0, "missing rate count")
-    cursor += 2
-    rates = []
-    for _ in range(max(1, sections)):
-        rate, end = fields(cursor)
-        rate, end = _number(rate), int(end)
-        _require((rate > 0 or sections == rate == 0) and end > (rates[-1][1] if rates else 0),
-                 "invalid rate table")
-        rates.append((rate, end))
-        cursor += 1
-    _require(len(lines) == cursor + {"1991": 3, "1999": 4, "2013": 6}[revision], "unexpected CFG tail")
-    start, precision = _timestamp(lines[cursor], revision)
-    trigger, other = _timestamp(lines[cursor+1], revision)
-    _require(precision == other, "mixed clock precision")
-    kind = lines[cursor+2].strip()
-    if cff:
-        kind = kind.upper()
-    _require(kind in ("BINARY", "BINARY32", "FLOAT32", "ASCII"), "unsupported DAT")
-    multiplier = 1 if revision == "1991" else _number(lines[cursor+3].strip())
-    _require(multiplier > 0, "invalid multiplier")
-    if revision == "2013":
-        zone, local = fields(cursor+4)
-        quality, leap = fields(cursor+5)
-        _require(all(re.fullmatch(r"(?:[+-]?[0-9]{1,2}(?:h[0-5][0-9])?|x)", v, re.I)
-                     for v in (zone, local)), "invalid time extension")
-        _require(re.fullmatch("[0-9a-fA-F]", quality) and leap in ("0", "1", "2", "3"),
-                 "invalid time quality")
-    return Configuration(lines, encoding, revision, a, d, network, sections, tuple(rates), cursor,
-                         trigger-start, precision, kind, multiplier)
-
-
 def inspect_dat(cfg, raw):
     """Independently check DAT layout and recorded ticks against the piecewise CFG clock."""
     n = cfg.rates[-1][1]
@@ -169,7 +64,10 @@ def inspect_dat(cfg, raw):
         for i, line in enumerate(rows):
             parts = line.split(",")
             _require(len(parts) == 2+cfg.analog+cfg.digital, "wrong row width")
-            clock[i] = int(parts[0]), int(parts[1])
+            index, tick = int(parts[0]), int(parts[1])
+            _require(index == i + 1, "nonsequential samples")
+            _require(-(1 << 63) <= tick < 1 << 63, "ASCII tick out of range")
+            clock[i] = index, tick
             for value in parts[2:2+cfg.analog]:
                 _number(value.strip())
             _require(all(v.strip() in ("0", "1") for v in parts[2+cfg.analog:]), "invalid bit")
@@ -381,9 +279,20 @@ def _verify_numeric(cfg, source, output):
                 max_time_error_ticks=0, first_max_sample=1)
 
 
-def _plan(source, profile, encoding):
-    cfg_path, dat_path = pair_paths(source)
-    raw, dat = cfg_path.read_bytes(), dat_path.read_bytes()
+def _plan(source, profile, encoding, indexed_dat=None, indexed_cfg=None):
+    if indexed_dat is None:
+        cfg_path, dat_path = pair_paths(source)
+    else:
+        cfg_path, dat_path = Path(source), Path(indexed_dat)
+        _require(profile == "closed" and cfg_path.parent == dat_path.parent
+                 and cfg_path.suffix.lower() == ".cfg" and dat_path.suffix.lower() == ".dat"
+                 and cfg_path.stem.casefold() == dat_path.stem.casefold()
+                 and all(p.is_file() and not p.is_symlink() for p in (cfg_path, dat_path)),
+                 "unsafe indexed pair")
+    # Only the first pass may reuse the bytes already classified by frequency.
+    # verify_one always reopens both source components independently.
+    raw = cfg_path.read_bytes() if indexed_cfg is None else indexed_cfg
+    dat = dat_path.read_bytes()
     _require(encoding in ("utf-8-sig", "cp1251"), "unsupported CFG encoding")
     if encoding == "cp1251":
         _require(not raw.startswith(b"\xef\xbb\xbf"), "conflicting UTF-8 BOM")
@@ -420,9 +329,9 @@ def _read_pair(cfg, dat):
     return rec
 
 
-def verify_one(source, output, profile, *, encoding="utf-8-sig"):
+def verify_one(source, output, profile, *, encoding="utf-8-sig", indexed_dat=None):
     """Verify a standalone staged pair. Results are private even for anonymous candidates."""
-    cfg, expected, dat, audit = _plan(source, profile, encoding)
+    cfg, expected, dat, audit = _plan(source, profile, encoding, indexed_dat)
     cfg_path, dat_path = pair_paths(output)
     companions = _companions(source) if profile == "closed-full" else {}
     expected_files = {cfg_path, dat_path}
@@ -475,10 +384,11 @@ def verify_one(source, output, profile, *, encoding="utf-8-sig"):
                 analog_count=cfg.analog, digital_count=cfg.digital, publish=False)
 
 
-def prepare_one(group, profile, staging, *, encoding="utf-8-sig"):
+def prepare_one(group, profile, staging, *, encoding="utf-8-sig", indexed_dat=None, indexed_cfg=None):
     """Stage one pair under an opaque content ID. Never modify the original pair."""
     source = system_path(group)
-    cfg, planned, dat, _ = _plan(source, profile, encoding)
+    _require(indexed_cfg is None or indexed_dat is not None, "incomplete inventory reference")
+    cfg, planned, dat, _ = _plan(source, profile, encoding, indexed_dat, indexed_cfg)
     if profile == "float32-exact":
         dat = _float32_dat(cfg, dat)
     elif profile == "anonymous-padding":
@@ -505,7 +415,7 @@ def prepare_one(group, profile, staging, *, encoding="utf-8-sig"):
         if profile in _REDACTED:
             for q in folder.iterdir():
                 os.utime(q, (946684800, 946684800))
-        report = verify_one(source, candidate, profile, encoding=encoding)
+        report = verify_one(source, candidate, profile, encoding=encoding, indexed_dat=indexed_dat)
         if target.exists() or target.is_symlink():
             raise FileExistsError("staging collision")
         folder.rename(target)

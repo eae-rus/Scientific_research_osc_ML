@@ -1,4 +1,4 @@
-"""Assemble the search or copy-only COMTRADE profile from an explicit allowlist."""
+"""Assemble a portable preprocessing profile from an explicit allowlist."""
 import argparse
 import hashlib
 import json
@@ -11,28 +11,68 @@ FILES = ("osc_tools/__init__.py", "osc_tools/io/__init__.py", "osc_tools/io/coll
 
 
 COMTRADE_FILES = tuple(f for f in FILES if f != "osc_tools/io/collection.py") + (
-    "osc_tools/core/__init__.py", "osc_tools/core/comtrade_custom.py",
-    "osc_tools/io/oscillogram.py", "osc_tools/io/comtrade_pair.py")
+    "osc_tools/core/__init__.py", "osc_tools/core/channels.py", "osc_tools/core/comtrade_custom.py",
+    "osc_tools/io/cfg.py", "osc_tools/io/oscillogram.py", "osc_tools/io/comtrade_pair.py")
+
+
+CFG_FILES = ("osc_tools/__init__.py", "osc_tools/io/__init__.py", "osc_tools/io/cfg.py",
+             "osc_tools/core/__init__.py", "osc_tools/core/channels.py") + tuple(
+    f"osc_tools/data_management/{module}.py"
+    for module in ("__init__", "channel_phases", "analog_plan", "reviewed_names", "voltage_review", "cfg_names", "name_stage")
+)
+CSV_FILES = COMTRADE_FILES + ("osc_tools/io/position_csv.py",)
+PIPELINE_FILES = tuple(dict.fromkeys((*CFG_FILES, *CSV_FILES))) + (
+    "osc_tools/io/frequencies.py", "osc_tools/data_management/pipeline.py",
+    "osc_tools/features/__init__.py", "osc_tools/features/position_norm.py",
+    "osc_tools/prepare.py",
+)
+PROFILES = {"csv": CSV_FILES, "search": FILES, "comtrade": COMTRADE_FILES,
+            "cfg": CFG_FILES, "pipeline": PIPELINE_FILES}
 
 
 def build(destination, profile="search"):
-    if profile not in ("search", "comtrade"):
+    if profile not in PROFILES:
         raise ValueError("unknown profile")
     repo = Path(__file__).resolve().parents[1]
     destination.mkdir(parents=True, exist_ok=False)
-    for name in (FILES if profile == "search" else COMTRADE_FILES):
+    for name in PROFILES[profile]:
         target = destination / name
         target.parent.mkdir(exist_ok=True, parents=True)
         shutil.copyfile(repo / name, target)
-    if profile == "comtrade":
-        shutil.copyfile(repo / "docs/preprocessing/COMTRADE.md", destination / "README.md")
+    if profile in ("cfg", "csv", "pipeline"):
+        shutil.copyfile(repo / "docs/preprocessing/PORTABLE.md", destination / "README.md")
+    if profile == "cfg":
+        (destination / "demo.cfg").write_bytes(
+            b"demo,x,1999\n1,0A,1D\n1,Trip,,,0\n50\n1\n1000,1\n"
+            b"01/01/2000,00:00:00.000000\n01/01/2000,00:00:00.000000\nASCII\n1\n")
+        (destination / "demo.py").write_text(
+            'from pathlib import Path\nfrom osc_tools.io.cfg import parse_cfg\n'
+            'from osc_tools.data_management.cfg_names import plan_names\n'
+            'raw = Path(__file__).with_suffix(".cfg").read_bytes()\n'
+            'print(parse_cfg(raw).revision)\n'
+            'result, rows = plan_names(raw, {}, {"Trip":"TRIP"}, profile="dictionary")\nprint(rows[0])\nprint(result.decode())\n',
+            encoding="utf8")
+        return _package(destination, "cfg-2", [], [])
+    if profile in ("comtrade", "csv", "pipeline"):
+        if profile == "comtrade":
+            shutil.copyfile(repo / "docs/preprocessing/COMTRADE.md", destination / "README.md")
         demo = destination / "sample"
         demo.mkdir()
         (demo / "demo.cfg").write_bytes(
             b"DEMO,REC,2013\n2,1A,1D\n1,I,A,,A,1,0,0,-10,10,1,1,S\n1,Trip,,,0\n"
             b"50\n1\n1000,2\n01/01/2000,00:00:00.000000\n01/01/2000,00:00:00.001000\nASCII\n1\n0,0\n0,0\n")
         (demo / "demo.dat").write_bytes(b"1,0,1,0\n2,1000,2,1\n")
-        return _package(destination, "comtrade-5", ["numpy==2.1.3", "polars==1.36.1"], [])
+        if profile == "csv":
+            (destination / "demo.py").write_text(
+                'from pathlib import Path\nfrom osc_tools.io.position_csv import export_csv, pair_record\n'
+                'base = Path(__file__).resolve().parent\n'
+                'record = pair_record(base / "sample/demo.cfg", "demo-version")\n'
+                'export_csv([record], base / "wide")\n', encoding="utf8")
+        if profile == "pipeline":
+            (destination / "digital.csv").write_text(
+                "Key,universal_code\nTrip,TRIP\n", encoding="utf8")
+        versions = {"csv":"csv-2", "pipeline":"pipeline-1", "comtrade":"comtrade-5"}
+        return _package(destination, versions[profile], ["numpy==2.1.3", "polars==1.36.1"], [])
     guide = repo / "notebooks/001_run_search_oscillograms_guide.ipynb"
     book = json.loads(guide.read_text(encoding="utf8"))
     book["cells"] = [cell for cell in book["cells"] if "search-profile" in cell["metadata"].get("tags", [])]
@@ -63,7 +103,7 @@ def build(destination, profile="search"):
 def _package(destination, profile, required, optional):
     files = {p.relative_to(destination).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
              for p in sorted(destination.rglob("*")) if p.is_file()}
-    manifest = dict(profile=profile, python="3.13", required=required, optional=optional,
+    manifest = dict(profile=profile, python="3.12" if profile in ("cfg-2", "csv-2", "pipeline-1") else "3.13", required=required, optional=optional,
                     files=files)
     (destination / "package.json").write_text(json.dumps(manifest, indent=2), encoding="utf8")
     archive = destination.with_suffix(".zip")
@@ -76,6 +116,6 @@ def _package(destination, profile, required, optional):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
-    parser.add_argument("--profile", choices=("search", "comtrade"), default="search")
+    parser.add_argument("--profile", choices=tuple(PROFILES), default="search")
     args = parser.parse_args()
     print(build(args.destination, args.profile))

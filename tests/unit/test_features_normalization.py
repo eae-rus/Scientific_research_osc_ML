@@ -249,41 +249,28 @@ class TestNormalizationLogic:
         assert '1Ip_PS' in result.columns
         assert '1Iz_PS' in result.columns
 
-    def test_merge_normalization_files_basic(self):
+    def test_merge_normalization_files_basic(self, tmp_path):
         """Test merge_normalization_files utility."""
         from osc_tools.features.normalization import CreateNormOsc
-        import shutil
-        
-        # Use a local temp dir to avoid PermissionError on Windows
-        local_tmp = PROJECT_ROOT / "tests" / "unit" / "tmp_merge_test"
-        if local_tmp.exists():
-            shutil.rmtree(local_tmp)
-        local_tmp.mkdir(parents=True)
-        
-        try:
-            # Create dummy CSV files
-            df1 = pl.DataFrame({'name': ['file1'], 'norm': ['YES'], '1Ub_PS': ['s']})
-            df2 = pl.DataFrame({'name': ['file2'], 'norm': ['NO'], '1Ub_PS': ['p']})
-            
-            csv1 = local_tmp / "norm_1.csv"
-            csv2 = local_tmp / "norm_2.csv"
-            df1.write_csv(csv1)
-            df2.write_csv(csv2)
-            
-            output_csv = local_tmp / "merged.csv"
-            
-            CreateNormOsc.merge_normalization_files(
-                input_paths_or_folder=str(local_tmp),
-                output_csv_path=str(output_csv),
-                file_pattern=r"norm_.*\.csv"
-            )
-            
-            assert os.path.exists(output_csv)
-            merged_df = pl.read_csv(output_csv, infer_schema_length=0)
-            assert len(merged_df) == 2
-            assert 'file1' in merged_df['name'].to_list()
-            assert 'file2' in merged_df['name'].to_list()
-        finally:
-            if local_tmp.exists():
-                shutil.rmtree(local_tmp)
+        # Create dummy CSV files
+        df1 = pl.DataFrame({'name': ['file1'], 'norm': ['YES'], '1Ub_PS': ['s']})
+        df2 = pl.DataFrame({'name': ['file2'], 'norm': ['NO'], '1Ub_PS': ['p']})
 
+        csv1 = tmp_path / "norm_1.csv"
+        csv2 = tmp_path / "norm_2.csv"
+        df1.write_csv(csv1)
+        df2.write_csv(csv2)
+
+        output_csv = tmp_path / "merged.csv"
+
+        CreateNormOsc.merge_normalization_files(
+            input_paths_or_folder=str(tmp_path),
+            output_csv_path=str(output_csv),
+            file_pattern=r"norm_.*\.csv"
+        )
+
+        assert os.path.exists(output_csv)
+        merged_df = pl.read_csv(output_csv, infer_schema_length=0)
+        assert len(merged_df) == 2
+        assert 'file1' in merged_df['name'].to_list()
+        assert 'file2' in merged_df['name'].to_list()

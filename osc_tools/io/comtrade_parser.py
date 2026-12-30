@@ -1,6 +1,7 @@
 import polars as pl
 import numpy as np
 import os
+from pathlib import Path
 import json
 import re
 from tqdm import tqdm
@@ -10,19 +11,40 @@ from osc_tools.features.normalization import NormOsc
 from osc_tools.data_management.comtrade_processing import ReadComtrade
 
 
+def _pdr_signal(frame):
+    """Select a complete binary source for one bus before any event cuts."""
+    def complete(name):
+        return (name in frame.columns and not frame[name].null_count()
+                and frame[name].cast(pl.Float64, strict=False).is_in([0., 1.]).all(ignore_nulls=False))
+
+    if frame.height and complete("rPDR PS"):
+        return pl.col("rPDR PS").cast(pl.Float64) == 1
+    phases = ["rPDR A", "rPDR B", "rPDR C"]
+    if frame.height and all(map(complete, phases)):
+        return pl.all_horizontal([pl.col(name).cast(pl.Float64) == 1 for name in phases])
+    return None
+
+
+def _legacy_names(filename):
+    # Preserve caller-supplied local tables. Outside the project use bundled defaults.
+    local = Path(filename)
+    path = local if local.is_file() else Path(__file__).resolve().parents[2] / filename
+    with open(path, encoding="utf-8-sig") as stream:
+        return json.load(stream)
+
+
 class ComtradeParser():
     """
     Этот класс реализован для преобразования необработанных файлов comtrade в файл csv.
     """
-    def __init__(self, raw_path='raw_data/', csv_path='', uses_buses = ['1', '2', '12']):
+    def __init__(self, raw_path='raw_data/', csv_path='', uses_buses = ['1', '2', '12'], *, analog_names=None, discrete_names=None):
         if not os.path.exists(raw_path):
             raise FileNotFoundError("Путь для необработанных файлов не существует")
          
-        # FIXME: Вам нужно добавить обход проблемы, когда эти файлы отсутствуют. Потому что их нужно откуда-то брать.
-        with open("dict_analog_names.json", "r") as file:
-            analog_names = json.load(file)
-        with open("dict_discrete_names.json", "r") as file:
-            discrete_names = json.load(file)
+        if analog_names is None:
+            analog_names = _legacy_names("dict_analog_names.json")
+        if discrete_names is None:
+            discrete_names = _legacy_names("dict_discrete_names.json")
         self.analog_names = analog_names
         self.discrete_names = discrete_names
 
@@ -45,6 +67,9 @@ class ComtradeParser():
         self.number_periods = 10 # TODO: Количество выборок устанавливается сейчас. Подумайте о задаче с привязкой ко времени или чем-то подобном.
         self.ml_all, self.ml_opr_swch, self.ml_abnorm_evnt, self.ml_emerg_evnt  = self.get_short_names_ml_signals()
 
+    def _cfg_files(self):
+        return sorted(name for name in os.listdir(self.raw_path) if name.lower().endswith(".cfg"))
+
     def create_csv(self, csv_name='dataset.csv', is_cut_out_area = False, is_simple_csv = False):
         """
         Эта функция DataFrame и сохраняет csv-файл из необработанных данных comtrade.
@@ -53,13 +78,12 @@ class ComtradeParser():
             csv_name (str): Имя файла csv.
         """
         dataset_dfs = []
-        raw_files = sorted([file for file in os.listdir(self.raw_path)
-                            if 'cfg' in file])
+        raw_files = self._cfg_files()
         with tqdm(total=len(raw_files), desc="Преобразование Comtrade в CSV") as pbar:
             for file in raw_files:
                 # TODO: нерационально использовать две переменные, а необходимые глобальные данные.
                 # необходимо будет подумать об оптимизации этого вопроса.
-                raw_date, raw_df = self.readComtrade.read_comtrade(self.raw_path + file)
+                raw_date, raw_df = self.readComtrade.read_comtrade(os.path.join(self.raw_path, file))
                 
                 # TODO: Добавить нормировку значений по аналогии с PDR и SPEF
                 # Но с параметром выбора (чтобы можно было её и не осуществлять)
@@ -92,7 +116,7 @@ class ComtradeParser():
             # Мы не перезаписываем исходные данные, а только создаем еще один csv-файл
             self.get_simple_dataset(dataset_df.clone())
         
-        dataset_df.write_csv(self.csv_path + csv_name)
+        dataset_df.write_csv(os.path.join(self.csv_path, csv_name))
         return dataset_df
     
     # TODO: подумать об универсанолизации данной функции с create_csv (основные замечания указаны там)
@@ -112,8 +136,7 @@ class ComtradeParser():
             signal_check_df = pl.read_csv(signal_check_results_path) # Загрузка файла проверки сигналов
         
         dataset_dfs = []
-        raw_files = sorted([file for file in os.listdir(self.raw_path)
-                            if 'cfg' in file])
+        raw_files = self._cfg_files()
         number_ocs_found = 0
         normOsc = NormOsc(norm_coef_file_path = norm_coef_file_path)
         with tqdm(total=len(raw_files), desc="Преобразование Comtrade в CSV") as pbar:
@@ -126,7 +149,7 @@ class ComtradeParser():
                         pbar.update(1) # Пропускаем файл, если его нет в signal_check_results_csv или contains_required_signals False
                         continue
                 
-                raw_date, raw_df = self.readComtrade.read_comtrade(self.raw_path + file)
+                raw_date, raw_df = self.readComtrade.read_comtrade(os.path.join(self.raw_path, file))
                 raw_df = normOsc.normalize_bus_signals(raw_df, filename_without_ext, yes_prase="YES", is_print_error=False)
                 if raw_df is None:
                     pbar.update(1)
@@ -147,10 +170,15 @@ class ComtradeParser():
                     samples_rate = raw_date.cfg.sample_rates[0][0]
                     number_samples = int(samples_rate / frequency) # TODO: Это не всегда будет целое число, но это редкость.
                     samples_before, samples_after = number_samples * self.number_periods, number_samples * self.number_periods
-                    if is_cut_out_area and is_check_PDR:
-                        buses_df = self.cut_out_area_for_PDR(buses_df, samples_before, samples_after)
-                        dataset_dfs.append(buses_df)
-                    else:
+                    if is_check_PDR:
+                        if is_cut_out_area:
+                            buses_df = self.cut_out_area_for_PDR(buses_df, samples_before, samples_after)
+                        else:
+                            groups = [group.with_columns(signal.alias("rPDR PS"))
+                                      for group in buses_df.partition_by("file_name", maintain_order=True)
+                                      if (signal := _pdr_signal(group)) is not None]
+                            buses_df = pl.concat(groups) if groups else pl.DataFrame()
+                    if not buses_df.is_empty():
                         dataset_dfs.append(buses_df)
                     number_ocs_found += 1
                     pbar.update(1)
@@ -160,7 +188,7 @@ class ComtradeParser():
             dataset_df = pl.concat(dataset_dfs, how="diagonal")
         else:
             dataset_df = pl.DataFrame()
-        dataset_df.write_csv(self.csv_path + csv_name)
+        dataset_df.write_csv(os.path.join(self.csv_path, csv_name))
         return dataset_df
     
     # TODO: подумать об универсанолизации данной функции с create_csv (основные замечания указаны там)
@@ -184,8 +212,7 @@ class ComtradeParser():
             spef_filenames_dict[filename].add(file_name_bus)
 
         dataset_dfs = []
-        raw_files = sorted([file for file in os.listdir(self.raw_path)
-                            if 'cfg' in file])
+        raw_files = self._cfg_files()
         number_spef_found = 0
         normOsc = NormOsc(norm_coef_file_path = norm_coef_file_path)
 
@@ -196,7 +223,7 @@ class ComtradeParser():
                     pbar.update(1)
                     continue
 
-                raw_date, raw_df = self.readComtrade.read_comtrade(self.raw_path + file)
+                raw_date, raw_df = self.readComtrade.read_comtrade(os.path.join(self.raw_path, file))
                 if not raw_df.is_empty():
                     raw_df = normOsc.normalize_bus_signals(raw_df, filename_without_ext, yes_prase="YES", is_print_error=False)
                     if raw_df is None:
@@ -206,20 +233,15 @@ class ComtradeParser():
                         continue
                         
                     buses_df = self.split_buses(raw_df, file, raw_date) # Использовать общий split_buses согласно вашему комментарию
-                    processed_bus_dfs = []
-                    
-                    unique_files = buses_df['file_name'].unique().to_list()
-                    for file_name_bus in unique_files:
-                        bus_df = buses_df.filter(pl.col('file_name') == file_name_bus)
-                        if file_name_bus in spef_filenames_dict[filename_without_ext]: # Дальнейшая фильтрация по имени шины
-                            bus_df = self._process_signals_for_SPEF(bus_df, is_print_error=False) # Оставить обработку как есть или заменить при необходимости
-                            if bus_df is not None:
-                                processed_bus_dfs.append(bus_df)
-
-                    if not processed_bus_dfs: # Нет обработанных датафреймов шин для этого файла
+                    if buses_df.is_empty():
                         pbar.update(1)
                         continue
-                    buses_df = pl.concat(processed_bus_dfs, how="diagonal")
+                    selected = sorted(spef_filenames_dict[filename_without_ext])
+                    buses_df = buses_df.filter(pl.col("file_name").is_in(selected))
+                    if buses_df.is_empty():
+                        pbar.update(1)
+                        continue
+                    buses_df = self._process_signals_for_SPEF(buses_df)
 
                     # TODO: Написать cut_out_area_for_SPEF
                     # В теории, можно по аналогии с поисковой функцией, но пока обойдусь без этого.
@@ -234,7 +256,7 @@ class ComtradeParser():
             dataset_df = pl.concat(dataset_dfs, how="diagonal")
         else:
             dataset_df = pl.DataFrame()
-        dataset_df.write_csv(self.csv_path + csv_name)
+        dataset_df.write_csv(os.path.join(self.csv_path, csv_name))
         return dataset_df
     
     # TODO: подумать об унификации данной вещи, пока это локальная реализация
@@ -245,7 +267,6 @@ class ComtradeParser():
         u_cl_names = {"UA CL", "UB CL", "UC CL"}
         # i_names = {"IA", "IB", "IC"}
         # pdr_PS_names = {"PDR PS"}
-        pdr_phase_names = {"rPDR A", "rPDR B", "rPDR C"}
         
         # Список для накопления обработанных групп
         processed_groups = []
@@ -303,23 +324,12 @@ class ComtradeParser():
                     (-(pl.col("IA") + pl.col("IC"))).alias("IB_proc")
                 )
 
-            # 4. Сигнал PDR:
-            # Если столбец "PDR PS" существует и первая строка не NaN, берем его для всей группы.
             if is_check_PDR:
-                if "rPDR PS" in group_df.columns and row0.get("rPDR PS") is not None:
-                    group_df = group_df.with_columns(pl.col("rPDR PS").alias("PDR_proc"))
-                elif all(row0.get(col) is not None for col in pdr_phase_names):
-                    # Векторная проверка для каждой строки: если все столбцы pdr_phase_names существуют и равны 1, то PDR = 1, иначе 0.
-                    expr = pl.lit(True)
-                    for col in pdr_phase_names:
-                        expr = expr & (pl.col(col) == 1)
-                    group_df = group_df.with_columns(expr.cast(pl.Int32).alias("PDR_proc"))
-                else:
-                    if is_print_error:
-                        print(f"Предупреждение: сигналы фазного напряжения PDR не найдены в {file_name}.")
-                        # Но это может случиться, это не системная ошибка.
+                signal = _pdr_signal(group_df)
+                if signal is None:
                     continue
-                
+                group_df = group_df.with_columns(signal.cast(pl.Int32).alias("PDR_proc"))
+
                 # Выбираем необходимые столбцы и переименовываем временные столбцы
                 processed_group = group_df.select(["file_name", "UA", "UB", "UC", "IA", "IB_proc", "IC", "PDR_proc"]).rename(
                     {"IB_proc": "IB", "PDR_proc": "rPDR PS"}
@@ -352,7 +362,7 @@ class ComtradeParser():
         all_signals = file_name | u_bb_names | u_cl_names | i_names | ml_names
 
         # Фильтруем столбцы, которые действительно присутствуют в DataFrame
-        available_signals = [col for col in all_signals if col in buses_df.columns]
+        available_signals = [col for col in buses_df.columns if col in all_signals]
 
         # Возвращаем набор данных, состоящий только из необходимых столбцов
         return buses_df.select(available_signals)
@@ -814,10 +824,10 @@ class ComtradeParser():
         и расширяя зону вокруг изменений на заданное число отсчётов.
 
         Сигнал для обнаружения изменений определяется по следующей логике:
-        1. Если столбец "rPDR PS" существует и содержит не только NaN, используется он (1 если значение == 1, иначе 0).
-        2. Иначе, если столбцы "rPDR A", "rPDR B", "rPDR C" существуют, 
+        1. Если столбец "rPDR PS" существует и полон, используется он (1 если значение == 1, иначе 0).
+        2. Иначе, если столбцы "rPDR A", "rPDR B", "rPDR C" полны,
            сигнал равен 1 только если все три столбца равны 1, иначе 0.
-        3. Иначе (если ни один из источников сигнала не доступен), сигнал считается равным 0 для всех строк.
+        3. Иначе (если ни один из источников сигнала не доступен), группа исключается.
 
         Аргументы:
             buses_df (pl.DataFrame): Исходный DataFrame с данными. Должен содержать столбец 'file_name'.
@@ -830,35 +840,11 @@ class ComtradeParser():
         """
         dataset_dfs = []
         
-        primary_signal_col = "rPDR PS"
-        composite_signal_cols = ["rPDR A", "rPDR B", "rPDR C"]
-
-        unique_files = buses_df['file_name'].unique().to_list()
-        for file_name in unique_files:
-            bus_df = buses_df.filter(pl.col('file_name') == file_name)
-            
-            signal_calculated = False
-            
-            # 1. Try primary signal "rPDR PS"
-            if primary_signal_col in bus_df.columns and bus_df[primary_signal_col].is_not_null().any():
-                bus_df = bus_df.with_columns((pl.col(primary_signal_col) == 1).alias("signal"))
-                signal_calculated = True
-
-            # 2. If primary signal not used, try composite signals
-            if not signal_calculated:
-                if all(col in bus_df.columns for col in composite_signal_cols):
-                    # Calculate composite signal: 1 only if ALL are 1
-                    expr = pl.lit(True)
-                    for col in composite_signal_cols:
-                        expr = expr & (pl.col(col) == 1)
-                    
-                    bus_df = bus_df.with_columns(expr.alias(primary_signal_col))
-                    bus_df = bus_df.with_columns((pl.col(primary_signal_col) == 1).alias("signal"))
-                    signal_calculated = True
-                    
-            # 3. Default to False if no signal source was found/usable
-            if not signal_calculated:
-                 continue 
+        for bus_df in buses_df.partition_by("file_name", maintain_order=True):
+            signal = _pdr_signal(bus_df)
+            if signal is None:
+                continue
+            bus_df = bus_df.with_columns(signal.alias("rPDR PS"), signal.alias("signal"))
 
             # Determine the previous signal state to detect changes
             bus_df = bus_df.with_columns(pl.col("signal").shift(1).fill_null(False).alias("prev_signal"))
@@ -984,7 +970,7 @@ class ComtradeParser():
         # Удаляем сигналы ML
         dataset_df = dataset_df.drop(list(ml_all))
         
-        dataset_df.write_csv(self.csv_path + csv_name)
+        dataset_df.write_csv(os.path.join(self.csv_path, csv_name))
 
     def structure_columns(self, dataset_df: pl.DataFrame) -> pl.DataFrame:
         """

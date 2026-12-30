@@ -11,7 +11,7 @@ from osc_tools.data_management.name_stage import (
 )
 from osc_tools.data_management.reviewed_names import reviewed_names, verify_snapshot
 from osc_tools.data_management.renaming import rename_digital_signals
-from scripts.discrete_review import describe
+from osc_tools.io.discrete_trace import describe
 
 
 @pytest.mark.parametrize("phases", ["AC", "ABC"])

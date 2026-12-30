@@ -1025,23 +1025,8 @@ class Comtrade:
         return "\n".join(lines)
 
     def dataframe_channel_map(self):
-        """Map (A/D, one-based position) to a unique column without changing CFG names."""
-        reserved = set(self.analog_channel_ids) | set(self.status_channel_ids)
-        used = {'Time'}
-        columns = {}
-        for kind, names in (('A', self.analog_channel_ids), ('D', self.status_channel_ids)):
-            for i, name in enumerate(names):
-                column = name
-                if column in used:
-                    base = f"{name}_{i}" if kind == 'A' else f"{name}_status_{i}"
-                    column = base
-                    suffix = 1
-                    while column in used or column in reserved:
-                        column = f"{base}_{suffix}"
-                        suffix += 1
-                columns[kind, i + 1] = column
-                used.add(column)
-        return columns
+        from osc_tools.core.channels import channel_map
+        return channel_map(self.analog_channel_ids, self.status_channel_ids)
 
     def to_dataframe(self):
         """

@@ -147,17 +147,14 @@ class NativeOscillogram:
     def trigger_timestamp(self):
         return self.cfg.trigger_timestamp
 
+    def dataframe_channel_map(self):
+        from osc_tools.core.channels import channel_map
+        return channel_map(self.analog_channel_ids, self.status_channel_ids, style="native")
+
     def to_dataframe(self) -> pl.DataFrame:
-        data = {'Time': self.time}
-        for names, channels, label in ((self.analog_channel_ids, self.analog, 'analog'),
-                                      (self.status_channel_ids, self.status, 'status')):
-            for i, (name, values) in enumerate(zip(names, channels)):
-                unique = name
-                suffix = 0
-                while unique in data:
-                    unique = f'{name}_{label}_{i}_{suffix}'
-                    suffix += 1
-                data[unique] = values
+        data = {"Time": self.time}
+        for (kind, pos), name in self.dataframe_channel_map().items():
+            data[name] = (self.analog if kind == "A" else self.status)[pos-1]
         return pl.DataFrame(data)
 
 

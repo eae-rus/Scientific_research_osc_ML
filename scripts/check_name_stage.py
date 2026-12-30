@@ -1,11 +1,9 @@
 """Exercise 08c on closed copies, including reviewed layouts outside 002 clock profiles."""
 
 from collections import Counter
-import contextlib
 import csv
 from osc_tools.core.comtrade_custom import Comtrade
 from osc_tools.io.comtrade_parser import ComtradeParser
-import io
 from itertools import groupby
 import json
 from pathlib import Path
@@ -184,9 +182,7 @@ def main():
             ]
         )
     )
-    cells = json.loads(
-        Path("notebooks/002_run_processing_oscillograms_guide.ipynb").read_text("utf8")
-    )["cells"]
+    from osc_tools.data_management.pipeline import run_002
     with TemporaryDirectory(dir=ROOT) as tmp:
         root = Path(tmp).resolve()
         raw = root / "input"
@@ -219,22 +215,16 @@ def main():
                 else:
                     assert a == b
         print("direct copies", len(outputs))
-        scope = {}
-        for i, cell in enumerate(cells):
-            if cell["cell_type"] == "code":
-                with contextlib.redirect_stdout(io.StringIO()):
-                    exec("".join(cell["source"]), scope)
-                if i == 2:
-                    scope.update(input_dir=raw, ALLOW_CP1251=True)
-                if i == 4:
-                    scope["private"] = root
-                if i == 8:
-                    scope["private"] = OUT.parents[1]
-        assert not scope["outputs"] and not (scope["review"] / "named").exists()
+        review = root / "review"
+        planned = run_002(raw, codes, allow_cp1251=True)
+        assert not review.exists()
+        batch = run_002(raw, codes, destination=review, allow_cp1251=True)
+        assert planned["records"] == [{k:v for k,v in r.items() if k != "output"}
+                                      for r in batch["records"]]
         from osc_tools.io.comtrade_pair import parse_cfg, inspect_dat
 
         exceptions = []
-        for entry in scope["decisions"]:
+        for entry in batch["decisions"]:
             if entry["status"] == "copied":
                 continue
             path = raw / entry["path"]
@@ -256,15 +246,8 @@ def main():
                     )
                 )
         write("deferred002.csv", exceptions)
-        print("002", Counter(r["status"] for r in scope["decisions"]))
-        for i in (16, 18):
-            exec(
-                "".join(cells[i]["source"]).replace(
-                    "APPLY_NAMES = False", "APPLY_NAMES = True"
-                ),
-                scope,
-            )
-        assert scope["outputs"]
+        print("002", Counter(r["status"] for r in batch["decisions"]))
+        assert batch["records"]
 
 
 if __name__ == "__main__":

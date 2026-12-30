@@ -7,14 +7,9 @@ import json
 from pathlib import Path
 import re
 
-import numpy as np
-
 from osc_tools.data_management.analog_plan import analog_key
 from osc_tools.data_management.name_stage import digital_proposal as proposal
-from osc_tools.io.discrete_trace import decode
-from .digital_headers import ROOT
-from .voltage_sources import CONFIG, OUT
-from .voltage_table import local_link
+from osc_tools.io.discrete_trace import decode, describe as describe
 
 
 def table(path):
@@ -27,6 +22,7 @@ def table(path):
 
 
 def write(name, rows):
+    from .digital_headers import ROOT
     with (ROOT / name).open("w", encoding="utf-8-sig", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(rows[0]), delimiter=";")
         writer.writeheader()
@@ -50,28 +46,9 @@ def category(name, code):
     return "6 other"
 
 
-def describe(bits):
-    x = bits.astype(np.int8)
-    changes = np.diff(x)
-    rising = np.flatnonzero(changes == 1) + 2
-    falling = np.flatnonzero(changes == -1) + 2
-    # Only bounded one-sample events, both high and low, no invented boundary edges.
-    pulses = np.flatnonzero((x[1:-1] != x[:-2]) & (x[1:-1] != x[2:])) + 2
-    return dict(
-        count=len(x),
-        first=int(x[0]),
-        last=int(x[-1]),
-        ones=int(x.sum()),
-        fraction=float(x.mean()),
-        rising=rising.tolist(),
-        falling=falling.tolist(),
-        single=pulses.tolist(),
-        constant=not bool(np.any(changes)),
-        packed_little_hex=np.packbits(x, bitorder="little").tobytes().hex(),
-    )
-
-
 def census():
+    from .voltage_sources import CONFIG, OUT
+    from .digital_headers import ROOT
     a, d = map(table, CONFIG["dictionaries"][-2:])
     known = set(d.values()) - {"-", "?", ""}
     paths = {}
@@ -157,6 +134,8 @@ def census():
 
 
 def inspect(candidates, paths, d):
+    from .voltage_table import local_link
+    from .digital_headers import ROOT
     errors = []
     results = []
     with (ROOT / "bits.jsonl").open("w", encoding="utf8") as out:

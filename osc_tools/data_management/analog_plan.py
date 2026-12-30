@@ -25,6 +25,7 @@ class Analog:
     name: str
     reason: str
     conflict: str = ""
+    layout_conflict: bool = False
 
     @property
     def phase(self):
@@ -67,6 +68,10 @@ def plan_analogs(source, codes, positions=None, *, reviewed=False):
             for r in block:
                 r.conflict = "input_boundary"
             continue
+        if len(block) == 3 and any(r.source[1].strip() not in ("", phase)
+                                    for r, phase in zip(block, "ABC", strict=True)):
+            for r in block:
+                r.layout_conflict = True
         for r, label in zip(block, "ABC" if len(block) == 3 else LINE_PHASES):
             special[r.position] = f"U | CableLine-{section} | phase: {label}"
 

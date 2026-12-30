@@ -7,7 +7,8 @@ import csv
 from tqdm import tqdm
 
 from osc_tools.io.comtrade_pair import pair_paths, parse_cfg, prepare_one
-from osc_tools.io.inventory import inventory, inspect_file, system_path
+from osc_tools.io.inventory import inspect_file, system_path
+from osc_tools.io.frequencies import extract_frequencies as extract_frequencies, frequency_inventory
 
 # Этот файл содержит функции для общей обработки файлов осциллограмм,
 # такие как удаление конфиденциальной информации и группировка.
@@ -116,73 +117,6 @@ def date_of_change_replacement(source_dir: str) -> None:
                 os.utime(file_path, times=(file_stat.st_atime, current_date.timestamp()))
 
 
-def _frequencies(cfg, threshold):
-    if cfg.sections != 1 or not 0 <= threshold <= 0.5:
-        return (0, 0)
-    values = cfg.network, cfg.rates[0][0]
-    if any(round(v) <= 0 or (v != round(v) and abs(v-round(v)) >= threshold) for v in values):
-        return (0, 0)
-    return tuple(round(v) for v in values)
-
-
-def extract_frequencies(file_path: str, threshold: float = 0.1, isPrintMessege: bool = False) -> tuple:
-    """Return a positive integer pair or the legacy missing-input sentinel (0, 0)."""
-    try:
-        return _frequencies(parse_cfg(Path(file_path).read_bytes()), threshold)
-    except (OSError, ValueError) as exc:
-        if isPrintMessege:
-            print(type(exc).__name__)
-        return (0, 0)
-
-
-def frequency_inventory(source_dir, threshold=0.1, *, hashes=False, allow_cp1251=False):
-    """Yield private per-occurrence decisions. Never infer frequencies from directories."""
-    root = system_path(source_dir)
-    for event in inventory(root, {"hashes": hashes}, hash_kinds={"pair"}):
-        if event["event"] == "error":
-            yield dict(status=event["error"], path=event["path"])
-            continue
-        if event["event"] != "group" or event["kind"] != "pair":
-            continue
-        parts = event["components"]
-        if not event["complete"]:
-            yield dict(status=event["status"], path=parts[0]["path"])
-            continue
-        roles = {part["role"]: part for part in parts}
-        cfg, dat = roles[".cfg"], roles[".dat"]
-        item = dict(path=cfg["path"], dat=dat["path"], status="ready")
-        try:
-            raw = (root / cfg["path"]).read_bytes()
-            if hashes and hashlib.sha256(raw).hexdigest() != cfg["sha256"]:
-                yield dict(item, status="changed")
-                continue
-            try:
-                info = parse_cfg(raw)
-            except UnicodeDecodeError:
-                if not allow_cp1251 or raw.startswith(b"\xef\xbb\xbf"):
-                    raise
-                info = parse_cfg(raw, "cp1251")
-                item["encoding"] = "cp1251"
-        except UnicodeDecodeError:
-            item["status"] = "encoding"
-        except ValueError:
-            item["status"] = "structure"
-        except OSError:
-            item["status"] = "io"
-        else:
-            network, rate = _frequencies(info, threshold)
-            item.update(network=network, rate=rate, sections=info.sections)
-            if not info.sections:
-                item["status"] = "zero_rates"
-            elif info.sections > 1:
-                item["status"] = "multiple_rates"
-            elif not rate:
-                item["status"] = "non_integer"
-            if hashes:
-                item["md5"] = dat["md5"]
-        yield item
-
-
 def grouping_by_sampling_rate_and_network(source_dir: str, threshold: float = 0.1,
                                           isPrintMessege: bool = False, *, destination=None, allow_cp1251=False):
     """Plan by default. An explicit disjoint destination stages closed copies only."""
@@ -193,13 +127,15 @@ def grouping_by_sampling_rate_and_network(source_dir: str, threshold: float = 0.
             raise ValueError("overlapping roots")
         target.mkdir(parents=True, exist_ok=False)
     decisions = []
-    for row in frequency_inventory(source, threshold, allow_cp1251=allow_cp1251):
+    for row in frequency_inventory(source, threshold, allow_cp1251=allow_cp1251,
+                                   include_cfg=destination is not None):
         if destination is not None and row["status"] == "ready":
             folder = target / f"f_network = {row['network']} and f_rate = {row['rate']}"
             folder.mkdir(exist_ok=True)
             try:
                 report = prepare_one(source / row["path"], "closed", folder,
-                                     encoding=row.get("encoding", "utf-8-sig"))
+                                     encoding=row.get("encoding", "utf-8-sig"),
+                                     indexed_dat=source / row["dat"], indexed_cfg=row.pop("cfg_bytes"))
                 row.update(status="copied", output=str(report["output"].relative_to(target)))
             except FileExistsError:
                 row["status"] = "collision"

@@ -7,7 +7,6 @@ from hashlib import sha256
 from itertools import permutations
 import re
 
-import numpy as np
 
 from osc_tools.data_management.channel_phases import phase_from_name
 
@@ -268,6 +267,8 @@ def voltage_evidence(values, candidate, abc):
         raise ValueError("expected four distinct analog positions")
     if values.ndim != 2 or max(positions) > values.shape[1] or len(values) < 2:
         raise ValueError("invalid voltage matrix")
+    import numpy as np
+
     block = np.asarray(values[:, np.array(positions) - 1], dtype=np.float64)
     if not np.isfinite(block).all() or np.any(np.ptp(block, axis=0) == 0):
         raise ValueError("missing or constant voltage")

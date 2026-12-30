@@ -193,3 +193,24 @@ def analyze(source, work, release, codes, emit):
                    nominal_tick_errors=int(np.count_nonzero(release.ticks !=
                        np.arange(len(release.samples)) * 1_000_000 // source.rate)))
     return summary, mapping
+
+
+def describe(bits):
+    x = bits.astype(np.int8)
+    changes = np.diff(x)
+    rising = np.flatnonzero(changes == 1) + 2
+    falling = np.flatnonzero(changes == -1) + 2
+    # Only bounded one-sample events, both high and low, no invented boundary edges.
+    pulses = np.flatnonzero((x[1:-1] != x[:-2]) & (x[1:-1] != x[2:])) + 2
+    return dict(
+        count=len(x),
+        first=int(x[0]),
+        last=int(x[-1]),
+        ones=int(x.sum()),
+        fraction=float(x.mean()),
+        rising=rising.tolist(),
+        falling=falling.tolist(),
+        single=pulses.tolist(),
+        constant=not bool(np.any(changes)),
+        packed_little_hex=np.packbits(x, bitorder="little").tobytes().hex(),
+    )
