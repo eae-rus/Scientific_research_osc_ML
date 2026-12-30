@@ -443,7 +443,22 @@ def candidate_rows(source):
     )
 
 
-def evidence(native, view):
+def registered_inputs(data):
+    """Classic BRS only. Physical inputs are numbered from one."""
+    from struct import unpack_from
+
+    if data[:4] != bytes((2, 12, 7, 6)):
+        return None
+    na, nd = unpack_from("<HH", data, 182)
+    pos = 192 + 13 * na + 4 - na % 4
+    (trips,) = unpack_from("<H", data, pos)
+    pos = (pos + 2 + 2 * trips + 3) // 4 * 4
+    if pos + 2 * ((nd + 7) // 8) > int.from_bytes(data[12:16], "little"):
+        raise ValueError("truncated registration mask")
+    return nd, [i + 1 for i in range(nd) if data[pos + i // 8] & (1 << (i % 8))]
+
+
+def evidence(native, view, registration=None):
     import numpy as np
     from osc_tools.io.analog_trace import analog_fingerprint
 
@@ -476,6 +491,18 @@ def evidence(native, view):
         else np.empty((len(x), 0), dtype=np.int8)
     )
     nb = np.asarray(native.status, dtype=np.int8).reshape(len(native.status), len(x)).T
+    projection = "unverified"
+    projected = None
+    if registration is not None:
+        total, positions = registration
+        if len(positions) != nb.shape[1]:
+            raise ValueError("registration mismatch")
+        if bits.shape[1] == total:
+            projection = "physical"
+            projected = bits[:, np.array(positions, dtype=int) - 1]
+        elif bits.shape[1] == len(positions):
+            projection = "rank_candidate"
+            projected = bits
     ticks = clock[:, 1].astype(float) * header[2]
     grid = np.arange(len(x)) * 1e6 / header[1]
     # Historical exports can specify their own transformer ratios.
@@ -494,7 +521,9 @@ def evidence(native, view):
 
     def si(label):
         label = unit(label)
-        return ("V", 1000) if label in ("кV", "kV") else (label, 1)
+        if label in ("кV", "kV", "кA", "kA"):
+            return label[-1], 1000
+        return label, 1
 
     native_units = [si(m.unit) for m in native.cfg.analog_channels]
     export_units = [si(r[4]) for r in fields]
@@ -509,6 +538,34 @@ def evidence(native, view):
         xf * [float(r[5]) for r in fields]
     )
     return dict(
+        mapped_bit_errors=int(np.count_nonzero(nb != projected))
+        if projected is not None
+        else None,
+        mapped_names=native.status_channel_ids
+        == [record.names[i - 1] for i in positions]
+        if projection == "physical" and record
+        else None,
+        native_edges=int(np.count_nonzero(np.diff(nb, axis=0))),
+        export_edges=int(np.count_nonzero(np.diff(projected.astype(np.int8), axis=0)))
+        if projected is not None
+        else None,
+        registration=json.dumps(registration),
+        projection=projection,
+        mapped_bits=np.array_equal(nb, projected) if projected is not None else None,
+        mapped_edges=np.array_equal(
+            np.diff(nb, axis=0), np.diff(projected.astype(np.int8), axis=0)
+        )
+        if projected is not None
+        else None,
+        different_positions=json.dumps(
+            [
+                registration[1][i]
+                for i in np.flatnonzero(np.any(nb != projected, axis=0))
+            ]
+        )
+        if projected is not None
+        else None,
+        encoding=record.encoding if record else "",
         si_compatible=compatible,
         declared_sides=all(len(r) == 13 for r in fields),
         primary_close=compatible
@@ -591,6 +648,15 @@ def audit_dfr(root, source, dest, inventory):
             ids[r["source"]] = shape
     pilot = {x["sha"] for x in json.loads(read(ROOT / "brs07-pilot.json"))}
     selected = {r["version"] for r in rows("links.csv") if r["primary_sha256"] in pilot}
+    selected.update(
+        sorted(
+            r["source"]
+            for r in rows("candidates.csv")
+            if r["kind"] == "bresler"
+            and r["same_rate_count"] == "1"
+            and r["source"] not in selected
+        )[:100]
+    )
     brs = {
         r["source"]: (int(r["analog"]), int(r["samples"]), float(r["rate"]))
         for r in rows("candidates.csv")
@@ -626,6 +692,11 @@ def audit_dfr(root, source, dest, inventory):
         files = {p.suffix.lower(): checked(p, h) for p, h in parts}
         cfg, dat = files[".cfg"], files[".dat"]
         enc, *view = analog_view(cfg, dat, include_codes=True)
+        if enc == "cp1251" and any(r[4] in ("Ђ", "Є‚") for r in view[0]):
+            alternative = cfg.decode("cp866").encode("utf8")
+            _, *decoded = analog_view(alternative, dat, include_codes=True)
+            if all(r[4] in ("А", "В", "кВ", "A", "V", "kV") for r in decoded[0]):
+                enc, view = "cp866", decoded
         nd = int(cfg.splitlines()[1].split(b",")[2].strip()[:-1])
         cache[vid] = (*view, decode(cfg, dat, enc) if nd else None)
     print("decoded", len(cache), flush=True)
@@ -679,14 +750,20 @@ def audit_dfr(root, source, dest, inventory):
         flush=True,
     )
     brs_report = []
+    deferred = []
     for vid, shape in brs.items():
         path, h = (
             local[vid][0]
             if vid in local
             else (root / index.outputs[vid][0][0], index.outputs[vid][1][0])
         )
-        checked(path, h)
-        native = load_oscillogram(path)
+        data = checked(path, h)
+        try:
+            registration = registered_inputs(data)
+            native = load_oscillogram(path)
+        except (ValueError, OSError) as exc:
+            deferred.extend((vid, other, str(exc)) for other in sorted(pairs[shape]))
+            continue
         if (
             native.analog_count,
             native.total_samples,
@@ -700,9 +777,18 @@ def audit_dfr(root, source, dest, inventory):
                     pair=other,
                     decision="review",
                     reviewer="",
-                    **evidence(native, cache[other]),
+                    **evidence(native, cache[other], registration),
                 )
             )
+    if len(brs_report) + len(deferred) != sum(len(pairs[k]) for k in brs.values()):
+        raise ValueError("incomplete BRS comparison")
+    if deferred:
+        with (dest / "deferred.csv").open(
+            "x", encoding="utf-8-sig", newline=""
+        ) as stream:
+            writer = csv.writer(stream, delimiter=";")
+            writer.writerow(["brs", "pair", "error"])
+            writer.writerows(deferred)
     print(
         "BRS",
         len(brs_report),

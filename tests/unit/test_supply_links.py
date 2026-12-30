@@ -217,3 +217,26 @@ def test_si_comparison_preserves_clock_and_units():
     assert evidence_row["primary_exact"] and evidence_row["grid_error_us"] == 234
     row[4] = "unknown"
     assert not evidence(t, view)["primary_close"]
+    t.status = [[0, 1], [1, 0]]
+    rec = NS(
+        names=["one", "skip", "three"],
+        encoding="cp866",
+        bits=np.array([[0, 1, 1], [1, 1, 0]]),
+    )
+    projected = evidence(t, (*view[:-1], rec), (3, [1, 3]))
+    assert projected["mapped_bits"] and projected["mapped_edges"]
+    assert not projected["bits"] and projected["projection"] == "physical"
+
+
+def test_registered_inputs_uses_one_based_mask():
+    from scripts.plan_links import registered_inputs
+
+    data = bytearray(240)
+    data[:4] = bytes((2, 12, 7, 6))
+    pack_into("<I", data, 12, 240)
+    pack_into("<HH", data, 182, 1, 10)
+    data[212:214] = bytes([5, 2])
+    assert registered_inputs(data) == (10, [1, 3, 10])
+    pack_into("<I", data, 12, 213)
+    with pytest.raises(ValueError):
+        registered_inputs(data)
