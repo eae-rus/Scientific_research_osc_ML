@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 
 from osc_tools.io.inventory import system_path
+from osc_tools.io.analog_trace import analog_fingerprint
 from osc_tools.io.oscillogram import iter_ekra_records, iter_oscillograms, load_oscillogram, OscillogramReadError
 
 
@@ -129,6 +130,7 @@ def test_frozen_vendor_samples(corpus, case):
     assert native.status_channel_ids == [row[1] for row in digital]
     np.testing.assert_allclose(native.time, time, rtol=0, atol=2e-6)
     np.testing.assert_array_equal(native.status, status)
+    aligned = []
     for actual, expected, meta, ref in zip(native.analog, samples,
                                           native.cfg.analog_channels, analog):
         # Сравниваем значения в одной шкале первичных или вторичных величин.
@@ -141,6 +143,7 @@ def test_frozen_vendor_samples(corpus, case):
         ps = ref[12] if len(ref) == 13 else 'S'
         if meta.pors != ps:
             factor = meta.primary / meta.secondary if meta.pors == 'S' else meta.secondary / meta.primary
+        aligned.append(actual.astype(float) * factor)
         if native.format == 'blackbox':
             # bb2cmt повторно квантует отсчёты АЦП и округляет A/B до шести значащих цифр.
             # Парсер формата производителя сохраняет исходные значения с плавающей точкой.
@@ -151,6 +154,10 @@ def test_frozen_vendor_samples(corpus, case):
             continue
         np.testing.assert_allclose(actual * factor, expected,
                                    rtol=3e-6, atol=abs(float(ref[5])) * 1.1 + 1e-6)
+    if native.format in ('bresler', 'ekra-dfr', 'ekra-ndr'):
+        exact = analog_fingerprint(aligned).ordered == analog_fingerprint(samples).ordered
+        assert exact == np.array_equal(aligned, samples)
+        assert exact == (native.format == 'ekra-ndr')
 
 
 def test_ndr_historical_views_against_vendor(corpus):

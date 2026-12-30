@@ -1,8 +1,52 @@
 """Positional analog comparisons for pairs sharing DAT. No channel matching."""
 from datetime import datetime
+from dataclasses import dataclass
+from hashlib import sha256
 from io import BytesIO
 
 import numpy as np
+
+
+@dataclass(frozen=True)
+class AnalogFingerprint:
+    ordered: str
+    unordered: str
+    channels: tuple[str, ...]
+    varying: int
+
+
+def analog_fingerprint(channels):
+    """Hash channel-major values in the caller's verified scale. NaN denotes missing.
+
+    Also usable separately for raw ADC codes up to 32 bits. Never infer a link
+    from a digest alone. Recheck values, timing, units and discrete events.
+    """
+    digests = []
+    varying = 0
+    length = None
+    for channel in channels:
+        values = np.array(channel, dtype="<f8", copy=True)
+        if values.ndim != 1 or not values.size or np.isinf(values).any():
+            raise ValueError("expected a nonempty trace without infinity")
+        if length is not None and values.size != length:
+            raise ValueError("inconsistent trace lengths")
+        length = values.size
+        missing = np.isnan(values)
+        valid = values[~missing]
+        varying += int(valid.size > 1 and valid.min() != valid.max())
+        values[missing | (values == 0)] = 0.0
+        digest = sha256(length.to_bytes(8, "little"))
+        digest.update(np.packbits(missing, bitorder="little"))
+        digest.update(values.tobytes())
+        digests.append(digest.digest())
+    if not digests:
+        raise ValueError("no analog channels")
+
+    def combined(parts):
+        return sha256(b"analog-v1" + len(parts).to_bytes(8, "little") + b"".join(parts)).hexdigest()
+
+    return AnalogFingerprint(combined(digests), combined(sorted(digests)),
+                             tuple(d.hex() for d in digests), varying)
 
 
 def _stamp(text):

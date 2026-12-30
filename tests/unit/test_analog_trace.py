@@ -2,9 +2,31 @@
 import struct
 
 import pytest
+import numpy as np
 
-from osc_tools.io.analog_trace import analog_view, compare_analog, single_rate_fields, trace_analog_channels
+from osc_tools.io.analog_trace import analog_fingerprint, analog_view, compare_analog, single_rate_fields, trace_analog_channels
 from osc_tools.io.discrete_trace import decode
+
+
+def test_fingerprint_preserves_masks_order_and_multiplicity():
+    a = np.array([-0., np.nan, 2.], dtype=">f8")
+    b = [1, 1, 1]
+    f = analog_fingerprint([a, b, b])
+    assert f == analog_fingerprint([[0., np.nan, 2], b, b])
+    assert np.signbit(a[0]) and np.isnan(a[1])
+    assert f.varying == 1 and f.channels[1] == f.channels[2]
+    other = analog_fingerprint([b, a, b])
+    assert f.unordered == other.unordered and f.ordered != other.ordered
+    for rows in ([a, b], [a, a, b], [[0, 0, 2], b, b], [[np.nan, 0, 2], b, b]):
+        assert f.unordered != analog_fingerprint(rows).unordered
+    assert analog_fingerprint([b, b]).varying == 0
+    assert analog_fingerprint([b]).ordered != analog_fingerprint([b[:2]]).ordered
+
+
+@pytest.mark.parametrize("rows", [[], [[]], [[1], [1, 2]], [[np.inf]]])
+def test_invalid_fingerprint(rows):
+    with pytest.raises(ValueError):
+        analog_fingerprint(rows)
 
 
 def test_ndr_decimal_comma_requires_explicit_profile():

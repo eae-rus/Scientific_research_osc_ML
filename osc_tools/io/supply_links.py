@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import re
+from struct import unpack_from
 from pathlib import PurePosixPath
 
 
@@ -92,3 +93,26 @@ class SupplyIndex:
                 defaults.get(vid),
                 list(self.alternatives(vid)),
             )
+
+
+def brs_shape(data):
+    """Screen only the two layouts supported by BreslerReader and BreslerFpReader."""
+    if len(data) >= 192 and data[:4] == bytes((2, 12, 7, 6)) and data[4] != 11:
+        n, offset = unpack_from("<ii", data, 8)
+        rate, na = unpack_from("<H6xH", data, 174)
+        if offset < 192 + 13 * na or offset + 2 * na * n > len(data):
+            raise ValueError("invalid BRS size")
+    elif len(data) >= 140 and data[:4] == bytes((10, 8, 20, 3)):
+        (offset,) = unpack_from("<I", data, len(data) - 4)
+        if (
+            not 4 <= offset <= len(data) - 140
+            or data[offset : offset + 4] != data[:4]
+            or data[offset + 7] != 2
+        ):
+            raise ValueError("unsupported FP header")
+        rate, n, na = unpack_from("<Ii48xi", data, offset + 32)
+    else:
+        raise ValueError("unsupported BRS")
+    if min(rate, n, na) <= 0:
+        raise ValueError("invalid BRS shape")
+    return na, n, rate
