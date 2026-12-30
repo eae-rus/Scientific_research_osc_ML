@@ -1,6 +1,7 @@
 """Deterministic group assignment shared by preprocessing and experiment plans."""
 
 import hashlib
+from bisect import bisect_left
 from collections.abc import Sequence
 
 
@@ -26,7 +27,7 @@ def assign_keys(
     n_groups = len(ranked)
     if n_groups <= 24:
         # Для малого числа сильно неравных файлов ищем subset, близкий к доле
-        # записей. Полный перебор при 18 Open_EE CSV остаётся дешёвым.
+        # записей. При одинаковой ошибке сохраняем прежнюю первую маску.
         total_records = len(keys)
         holdout_keys = (
             _closest_weight_subset(
@@ -81,16 +82,28 @@ def _closest_weight_subset(
     if target_records <= 0 or not ordered_keys:
         return set()
     weights = [len(groups[key]) for key in ordered_keys]
-    best_mask = 0
-    best_distance = float("inf")
-    for mask in range(1, 1 << len(ordered_keys)):
-        total = sum(
-            weight for index, weight in enumerate(weights) if mask & (1 << index)
-        )
-        distance = abs(total - target_records)
-        if distance < best_distance:
-            best_distance = distance
-            best_mask = mask
-            if distance == 0:
-                break
-    return {key for index, key in enumerate(ordered_keys) if best_mask & (1 << index)}
+
+    # В старом переборе побеждала минимальная ненулевая маска при равном
+    # расстоянии. Для каждой суммы достаточно её первой маски в половине.
+    def first_masks(sizes: list[int]) -> dict[int, int]:
+        choices = {0: 0}
+        for bit, size in enumerate(sizes):
+            for count, mask in list(choices.items()):
+                choices.setdefault(count + size, mask | (1 << bit))
+        return choices
+
+    middle = len(weights) // 2
+    low = first_masks(weights[:middle])
+    totals = sorted(low)
+    best = (abs(weights[0] - target_records), 1)
+    for count, upper in first_masks(weights[middle:]).items():
+        # Пустая нижняя половина допустима только при непустой верхней.
+        start = 0 if upper else 1
+        nearest = bisect_left(totals, target_records - count, lo=start)
+        for j in (nearest - 1, nearest):
+            if start <= j < len(totals):
+                mask = (upper << middle) | low[totals[j]]
+                best = min(best, (abs(count + totals[j] - target_records), mask))
+        if best[0] == 0:
+            break
+    return {key for i, key in enumerate(ordered_keys) if best[1] & (1 << i)}
