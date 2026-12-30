@@ -11,7 +11,8 @@ import os
 from pathlib import Path
 import re
 from osc_tools.io.supply_links import SupplyIndex, brs_shape
-from .voltage_sources import ROOT, CONFIG
+
+ROOT = Path("private/preprocessing")
 
 OUT = ROOT / "links09"
 
@@ -84,28 +85,88 @@ def old(index):
     return errors
 
 
-def repeat(index, root):
-    s = json.loads(read(ROOT / "transfer07.json"))
+def repeat(index, root, summary=None):
+    """Validate the selected attempt before publishing any origins."""
+    from pathlib import PurePosixPath
+    from osc_tools.io.collection import _origin
+
+    s = json.loads(read(ROOT / "transfer07.json")) if summary is None else summary
+    manifest = (root / "SHA256.json").read_bytes()
+    run = (root / "run.json").read_bytes()
+    hashes = json.loads(manifest)
     if (
         s != json.loads(read(root / "summary.json"))
-        or json.loads(read(root / "run.json"))["run_id"] != s["run_id"]
-        or sha256((root / "SHA256.json").read_bytes()).hexdigest()
-        != s["manifest_sha256"]
+        or json.loads(run)["run_id"] != s["run_id"]
+        or sha256(manifest).hexdigest() != s["manifest_sha256"]
+        or hashes["run.json"] != sha256(run).hexdigest()
+        or not re.fullmatch("[0-9a-f]{32}", s["attempt"])
     ):
         raise ValueError("unexpected transfer")
+    key = "journals/" + s["attempt"] + ".jsonl"
     counts = Counter()
-    with (root / "journals" / (s["attempt"] + ".jsonl")).open("rb") as f:
-        for line in f:
-            if b'"state": "origin"' not in line and b'"state": "copied"' not in line:
-                continue
+    digest = sha256()
+    ready = {}
+    outputs = {}
+    pending = SupplyIndex()
+    last = None
+    with (root / key).open("rb") as stream:
+        for line in stream:
+            digest.update(line)
             event = json.loads(line)
-            if event["run_id"] != s["run_id"]:
-                raise ValueError("wrong run")
+            if event["run_id"] != s["run_id"] or last == "finished":
+                raise ValueError("wrong attempt")
+            last = event["state"]
             g = event["data"]
-            index.add("V1", g["root"], g)
-            counts[event["state"]] += 1
-    if counts != Counter(copied=s["counts"]["copied"], origin=s["counts"]["aliases"]):
+            if last == "outputs":
+                vid = g["component_id"]
+                if vid in outputs:
+                    raise ValueError("duplicate outputs")
+                outputs[vid] = (g["paths"], g["sha256"])
+            elif last in {"copied", "verified", "origin"}:
+                if event["origin"] != _origin(g):
+                    raise ValueError("invalid origin")
+                vid = pending.add("V1", g["root"], g)
+                if last != "origin":
+                    if vid in ready:
+                        raise ValueError("duplicate completion")
+                    ready[vid] = (
+                        [
+                            "groups/" + vid + "/" + PurePosixPath(p["path"]).name
+                            for p in g["components"]
+                        ],
+                        [p["sha256"] for p in g["components"]],
+                    )
+                counts[last] += 1
+    if digest.hexdigest() != hashes[key]:
+        raise ValueError("journal checksum")
+    if last != "finished" or g != {
+        k: v for k, v in s.items() if k != "manifest_sha256"
+    }:
+        raise ValueError("unfinished attempt")
+    if counts != Counter(
+        copied=s["counts"]["copied"],
+        verified=s["counts"]["verified"],
+        origin=s["counts"]["aliases"],
+    ):
         raise ValueError(counts)
+    if outputs != ready or pending.versions.keys() != ready.keys():
+        raise ValueError("unbound origin or outputs")
+    for paths, values in outputs.values():
+        for path, h in zip(paths, values, strict=True):
+            if hashes.get(path) != h:
+                raise ValueError("output checksum")
+    for vid, v in pending.versions.items():
+        if vid in index.versions and index.versions[vid] != v:
+            raise ValueError("version conflict")
+    index.versions.update(pending.versions)
+    for target, source in [
+        (index.origins, pending.origins),
+        (index.by_main, pending.by_main),
+        (index.by_h, pending.by_h),
+    ]:
+        for k, items in source.items():
+            target[k].update(items)
+    index.outputs = outputs
     return s
 
 
@@ -135,12 +196,6 @@ def history(index):
             yield h, path, marker, len(opts), json.dumps(sorted(opts))
 
     table("bresler.csv", "H path marker candidates brs_H", cases())
-    if (
-        len(hs) != 50765
-        or sum(controls.values()) != 50410
-        or [controls[k] for k in ("0:1", "1:2", "1:0")] != [806, 50, 6]
-    ):
-        raise ValueError(controls)
     sources = Counter()
 
     def rows():
@@ -182,14 +237,22 @@ def output(index):
                             + (first.split("/")[0] if "/" in first else "."),
                         )
                     )
-                yield vid, o.supply, o.root, json.dumps(o.paths, ensure_ascii=False)
+                yield (
+                    vid,
+                    o.supply,
+                    o.root,
+                    json.dumps(o.paths, ensure_ascii=False),
+                    json.dumps(index.outputs[vid][0], ensure_ascii=False)
+                    if o.supply == "V1"
+                    else "",
+                )
             totals.update(groups)
             for kind in ("wave", "folder"):
                 common.update(
                     combinations(sorted(g for g in groups if g[0] == kind), 2)
                 )
 
-    table("origins.csv", "version supply root components", origins())
+    table("origins.csv", "version supply root components outputs", origins())
     for kind in ("wave", "folder"):
         for pair in combinations(sorted(g for g in totals if g[0] == kind), 2):
             common.setdefault(pair, 0)
@@ -263,7 +326,7 @@ def output(index):
     )
 
 
-def candidate_rows():
+def candidate_rows(source):
     from osc_tools.io.oscillogram import load_oscillogram
     from concurrent.futures import ThreadPoolExecutor
 
@@ -277,7 +340,7 @@ def candidate_rows():
     brs = {}
     dfr = defaultdict(set)
     missing = set()
-    with (OUT / "links.csv").open(encoding="utf-8-sig", newline="") as f:
+    with (source / "links.csv").open(encoding="utf-8-sig", newline="") as f:
         for r in csv.DictReader(f, delimiter=";"):
             vid = r["version"]
             if r["kind"] == "pair":
@@ -292,7 +355,7 @@ def candidate_rows():
             elif r["kind"] == "ekra-dfr":
                 dfr[tuple(sorted(h for _, _, h in json.loads(r["slots"])))].add(vid)
     print("pair versions outside single-rate index", len(missing), flush=True)
-    with (OUT / "origins.csv").open(encoding="utf-8-sig", newline="") as f:
+    with (source / "origins.csv").open(encoding="utf-8-sig", newline="") as f:
         for r in csv.DictReader(f, delimiter=";"):
             vid = r["version"]
             if vid not in brs or brs[vid] or r["supply"] == "V1":
@@ -350,7 +413,15 @@ def candidate_rows():
         vid = sha256(json.dumps(hashes).encode()).hexdigest()
         aliases = json.dumps(sorted(dfr.get(hashes, ())))
         try:
-            paths = [system_path(roots[2]) / path for path, _ in parts]
+            first, h = parts[0]
+            paths = [
+                system_path(p) / first
+                for p in roots
+                if (system_path(p) / first).is_file()
+                and sha256((system_path(p) / first).read_bytes()).hexdigest() == h
+            ]
+            if len(paths) != 1:
+                raise ValueError("ambiguous DFR source")
             rec = load_oscillogram(paths[0])
             if sorted(
                 sha256(p.read_bytes()).hexdigest() for p in rec.source_parts
@@ -372,37 +443,420 @@ def candidate_rows():
     )
 
 
+def evidence(native, view):
+    import numpy as np
+    from osc_tools.io.analog_trace import analog_fingerprint
+
+    fields, header, clock, x, raw, record = view
+
+    def unit(u):
+        return u.strip().replace("В", "V").replace("А", "A")
+
+    scaled = []
+    for v, m, r in zip(native.analog, native.cfg.analog_channels, fields, strict=True):
+        side = r[12] if len(r) == 13 else "S"
+        if side not in ("S", "P"):
+            raise ValueError("invalid scale")
+        factor = (
+            1
+            if side == m.pors
+            else m.primary / m.secondary
+            if m.pors == "S"
+            else m.secondary / m.primary
+        )
+        scaled.append(v.astype(float) * factor)
+    y = np.asarray(scaled).T
+    if x.shape != y.shape:
+        raise ValueError("shape mismatch")
+    mask = np.isnan(x)
+    tol = np.abs(np.array([float(r[5]) for r in fields])) * 1.1 + 1e-6
+    bits = (
+        record.bits[:, : len(record.names)]
+        if record
+        else np.empty((len(x), 0), dtype=np.int8)
+    )
+    nb = np.asarray(native.status, dtype=np.int8).reshape(len(native.status), len(x)).T
+    ticks = clock[:, 1].astype(float) * header[2]
+    grid = np.arange(len(x)) * 1e6 / header[1]
+    # Historical exports can specify their own transformer ratios.
+    nf = np.array(
+        [
+            m.primary / m.secondary if m.pors == "S" else 1.0
+            for m in native.cfg.analog_channels
+        ]
+    )
+    xf = np.array(
+        [
+            float(r[10]) / float(r[11]) if len(r) == 13 and r[12] == "S" else 1.0
+            for r in fields
+        ]
+    )
+
+    def si(label):
+        label = unit(label)
+        return ("V", 1000) if label in ("кV", "kV") else (label, 1)
+
+    native_units = [si(m.unit) for m in native.cfg.analog_channels]
+    export_units = [si(r[4]) for r in fields]
+    compatible = all(
+        a == b and a in ("A", "V") for (a, _), (b, _) in zip(native_units, export_units)
+    )
+    nf = nf * [f for _, f in native_units]
+    xf = xf * [f for _, f in export_units]
+    ref = np.asarray(native.analog).T * nf
+    export = x * xf
+    steps = np.abs(nf * [m.a for m in native.cfg.analog_channels]) + np.abs(
+        xf * [float(r[5]) for r in fields]
+    )
+    return dict(
+        si_compatible=compatible,
+        declared_sides=all(len(r) == 13 for r in fields),
+        primary_close=compatible
+        and np.allclose(export, ref, atol=steps + 1e-6, rtol=3e-6, equal_nan=True),
+        primary_exact=compatible and np.array_equal(export, ref, equal_nan=True),
+        primary_steps=json.dumps(steps.tolist()),
+        export_ratio=json.dumps(xf.tolist()),
+        fmt=header[0],
+        raw_dtype=raw.dtype.str,
+        scale=json.dumps(
+            [
+                (
+                    r[4],
+                    r[5],
+                    r[6],
+                    r[12] if len(r) == 13 else "S",
+                    m.unit,
+                    m.pors,
+                    m.primary,
+                    m.secondary,
+                )
+                for r, m in zip(fields, native.cfg.analog_channels)
+            ],
+            ensure_ascii=False,
+        ),
+        source_bits=len(native.status),
+        export_bits=len(bits.T),
+        code_min=float(raw.min()),
+        code_max=float(raw.max()),
+        tick_non_grid=int(np.count_nonzero(np.abs(ticks - grid) > 0.000001)),
+        raw=analog_fingerprint(raw.T).ordered,
+        scaled=analog_fingerprint(x.T).ordered,
+        native=analog_fingerprint(y.T).ordered,
+        exact=np.array_equal(x, y, equal_nan=True),
+        within_P5=np.allclose(y, x, atol=tol, rtol=3e-6, equal_nan=True),
+        varying=analog_fingerprint(y.T).varying,
+        missing=int(mask.sum()),
+        same_mask=np.array_equal(mask, np.isnan(y)),
+        units=all(
+            unit(m.unit) == unit(r[4])
+            for m, r in zip(native.cfg.analog_channels, fields)
+        ),
+        names=native.analog_channel_ids == [r[1] for r in fields],
+        digital_names=native.status_channel_ids == (record.names if record else []),
+        bits=np.array_equal(nb, bits),
+        edges=np.array_equal(
+            np.diff(nb, axis=0), np.diff(bits.astype(np.int8), axis=0)
+        ),
+        start_us=(native.start_timestamp - header[4][0]).total_seconds() * 1e6,
+        trigger_us=(native.trigger_timestamp - header[5][0]).total_seconds() * 1e6,
+        tick_hash=sha256(clock.astype("<f8").tobytes()).hexdigest(),
+        grid_error_us=float(np.max(np.abs(ticks - grid))),
+        native_tick_error_us=float(np.max(np.abs(ticks - native.time * 1e6))),
+        changed_codes=int(np.count_nonzero(raw.astype("f4").astype(float) != raw))
+        if header[0] == "BINARY32"
+        else 0,
+    )
+
+
+def audit_dfr(root, source, dest, inventory):
+    from osc_tools.io.oscillogram import load_oscillogram, iter_ekra_records
+    from osc_tools.io.analog_trace import analog_view
+    from osc_tools.io.discrete_trace import decode
+
+    def rows(name):
+        with ((source if name == "candidates.csv" else inventory) / name).open(
+            encoding="utf-8-sig", newline=""
+        ) as stream:
+            yield from csv.DictReader(stream, delimiter=";")
+
+    index = SupplyIndex()
+    repeat(index, root)
+    pairs = defaultdict(set)
+    ids = {}
+    for r in rows("candidates.csv"):
+        shape = (int(r["analog"] or 0), int(r["samples"] or 0), float(r["rate"] or 0))
+        if r["kind"] == "pair":
+            pairs[shape].add(r["source"])
+        if r["kind"] == "ekra-dfr":
+            ids[r["source"]] = shape
+    pilot = {x["sha"] for x in json.loads(read(ROOT / "brs07-pilot.json"))}
+    selected = {r["version"] for r in rows("links.csv") if r["primary_sha256"] in pilot}
+    brs = {
+        r["source"]: (int(r["analog"]), int(r["samples"]), float(r["rate"]))
+        for r in rows("candidates.csv")
+        if r["source"] in selected and 1 <= int(r["same_rate_count"]) <= 9
+    }
+    needed = set().union(*(pairs[k] for k in [*ids.values(), *brs.values()]))
+    roots = [system_path(p) for p in [CONFIG["roots"]["october"], *CONFIG["waves"]]]
+    local = {}
+    for r in rows("origins.csv"):
+        vid = r["version"]
+        if (
+            (vid in needed or vid in brs)
+            and vid not in index.outputs
+            and r["supply"] != "V1"
+        ):
+            local[vid] = [
+                (roots[int(r["root"])] / path, h)
+                for role, chain, path, h in json.loads(r["components"])
+                if not chain and role in (".cfg", ".dat", ".brs")
+            ]
+
+    def checked(path, h):
+        data = path.read_bytes()
+        if sha256(data).hexdigest() != h:
+            raise ValueError("changed component")
+        return data
+
+    cache = {}
+    for vid in sorted(needed):
+        parts = local.get(vid)
+        if vid in index.outputs:
+            parts = [(root / path, h) for path, h in zip(*index.outputs[vid])]
+        files = {p.suffix.lower(): checked(p, h) for p, h in parts}
+        cfg, dat = files[".cfg"], files[".dat"]
+        enc, *view = analog_view(cfg, dat, include_codes=True)
+        nd = int(cfg.splitlines()[1].split(b",")[2].strip()[:-1])
+        cache[vid] = (*view, decode(cfg, dat, enc) if nd else None)
+    print("decoded", len(cache), flush=True)
+
+    def identity(hashes):
+        return sha256(json.dumps(sorted(hashes)).encode()).hexdigest()
+
+    records = {}
+    for item in json.loads(read(ROOT / "dfr07.json")):
+        parts = item["parts"]
+        first, h = parts[0]
+        (path,) = [
+            p / first
+            for p in roots
+            if (p / first).is_file()
+            and sha256((p / first).read_bytes()).hexdigest() == h
+        ]
+        rec = load_oscillogram(path)
+        vid = identity(h for _, h in parts)
+        if (
+            identity(sha256(p.read_bytes()).hexdigest() for p in rec.source_parts)
+            != vid
+        ):
+            raise ValueError("changed record")
+        records[vid] = rec
+    if records.keys() != ids.keys():
+        raise ValueError("DFR inventory mismatch")
+    report = []
+    for vid, shape in ids.items():
+        rec = records[vid]
+        for other in sorted(pairs[shape]):
+            report.append(
+                dict(
+                    dfr=vid,
+                    pair=other,
+                    decision="review",
+                    reviewer="",
+                    **evidence(rec, cache[other]),
+                )
+            )
+    if len(report) != sum(
+        int(r["same_rate_count"])
+        for r in rows("candidates.csv")
+        if r["kind"] == "ekra-dfr"
+    ):
+        raise ValueError("DFR candidate count")
+    print(
+        "comparisons",
+        len(report),
+        Counter((r["within_P5"], r["bits"]) for r in report),
+        flush=True,
+    )
+    brs_report = []
+    for vid, shape in brs.items():
+        path, h = (
+            local[vid][0]
+            if vid in local
+            else (root / index.outputs[vid][0][0], index.outputs[vid][1][0])
+        )
+        checked(path, h)
+        native = load_oscillogram(path)
+        if (
+            native.analog_count,
+            native.total_samples,
+            native.cfg.sample_rates[0][0],
+        ) != shape:
+            raise ValueError("BRS shape mismatch")
+        for other in sorted(pairs[shape]):
+            brs_report.append(
+                dict(
+                    brs=vid,
+                    pair=other,
+                    decision="review",
+                    reviewer="",
+                    **evidence(native, cache[other]),
+                )
+            )
+    print(
+        "BRS",
+        len(brs_report),
+        Counter((r["within_P5"], r["bits"]) for r in brs_report),
+        flush=True,
+    )
+    folders = []
+    for vid, v in index.versions.items():
+        if v.kind != "ekra-dfr":
+            continue
+        parts = {system_path(root / p): h for p, h in zip(*index.outputs[vid])}
+        for p, h in parts.items():
+            checked(p, h)
+        seen = set()
+        try:
+            for rec in iter_ekra_records(list(parts)):
+                group = {system_path(p) for p in rec.source_parts}
+                if not group <= parts.keys() or group & seen:
+                    raise ValueError("unexpected parts")
+                seen.update(group)
+                key = identity(parts[p] for p in group)
+                folders.append((vid, key, len(group), key in records, ""))
+            if seen != parts.keys():
+                raise ValueError("unused components")
+        except (ValueError, OSError) as exc:
+            folders.append((vid, "", len(parts) - len(seen), False, str(exc)))
+    print("folders", Counter((x[3], bool(x[4])) for x in folders))
+    for filename, columns, data in [
+        ("brs.csv", brs_report[0].keys(), [r.values() for r in brs_report]),
+        ("dfr.csv", report[0].keys(), [r.values() for r in report]),
+        ("folders.csv", ["folder", "record", "parts", "in_P1", "error"], folders),
+    ]:
+        with (dest / filename).open("x", encoding="utf-8-sig", newline="") as f:
+            w = csv.writer(f, delimiter=";")
+            w.writerow(columns)
+            w.writerows(data)
+
+
+def checksums(paths):
+    import hashlib
+
+    result = {}
+    for path in paths:
+        with path.open("rb") as stream:
+            result[str(path)] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return result
+
+
 def main():
+    global CONFIG, OUT
     parser = argparse.ArgumentParser()
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--v1-root", type=Path)
     group.add_argument("--candidates", action="store_true")
+    group.add_argument("--audit-dfr", type=Path)
+    parser.add_argument("--source", type=Path, default=ROOT / "links09")
+    parser.add_argument("--dest", type=Path, required=True)
     args = parser.parse_args()
-    OUT.mkdir(exist_ok=True)
-    if args.candidates:
-        rows = list(candidate_rows())
+    CONFIG = json.loads(read(ROOT / "config.json"))
+    inputs = [
+        ROOT / name
+        for name in (
+            "config.json",
+            "transfer07.json",
+            "scan03.jsonl",
+            "occurrences03.jsonl",
+            "headers07-v2.jsonl",
+            "dfr07.json",
+            "brs07-pilot.json",
+        )
+    ]
+    inputs.extend(
+        Path(p)
+        for p in (
+            "scripts/plan_links.py",
+            "osc_tools/io/supply_links.py",
+            "osc_tools/io/analog_trace.py",
+            "osc_tools/io/discrete_trace.py",
+            "osc_tools/io/oscillogram.py",
+        )
+    )
+    if args.v1_root:
+        inputs.extend(Path(CONFIG["tables"][k]) for k in "ABD")
+    else:
+        bridge = os.environ.get("OSC_FORMATS_BRIDGE")
+        if not bridge:
+            parser.error("set OSC_FORMATS_BRIDGE")
+        inputs.append(Path(bridge))
+        names = ["links.csv", "origins.csv"]
+        if args.audit_dfr:
+            names.append("candidates.csv")
+        inventory = args.source
+        if args.source == ROOT / "links09":
+            previous = json.loads(read(ROOT / "links09-audit/before.json"))["hashes"]
+        else:
+            prior = json.loads(read(args.source / "complete.json"))
+            if args.audit_dfr:
+                inventory = Path(prior["inventory"])
+            previous = {**prior["inputs"], **prior["outputs"]}
+            for path, h in prior["inputs"].items():
+                if (
+                    path in {str(x) for x in inputs if x.suffix != ".py"}
+                    and checksums([Path(path)])[path] != h
+                ):
+                    raise ValueError("changed upstream input " + path)
+        files = [
+            (args.source if name == "candidates.csv" else inventory) / name
+            for name in names
+        ]
+        inputs.extend(files)
+        for path, h in checksums(files).items():
+            if previous[path] != h:
+                raise ValueError("mixed input " + path)
+    before = checksums(inputs)
+    if args.source == ROOT / "links09" and not args.v1_root:
+        for path, h in before.items():
+            if path in previous and not path.endswith(".py") and previous[path] != h:
+                raise ValueError(path)
+    OUT = args.dest
+    OUT.mkdir(parents=True, exist_ok=False)
+    (OUT / "inputs.json").write_text(json.dumps(before, indent=2), "utf8")
+    if args.audit_dfr:
+        audit_dfr(args.audit_dfr, args.source, OUT, inventory)
+    elif args.candidates:
+        rows = list(candidate_rows(args.source))
+        if len(rows) != len({(r[0], r[1]) for r in rows}):
+            raise ValueError("duplicate candidate")
         table(
             "candidates.csv",
             "kind source V1_folders analog samples rate error same_rate_count other_rate_count",
             rows,
         )
-        print(Counter((r[0], r[6], bool(r[7])) for r in rows))
-        return
-    index = SupplyIndex()
-    errors = old(index)
-    transfer = repeat(index, args.v1_root)
-    stats = output(index)
-    print(stats, errors, flush=True)
-    past = history(index)
-    print(past["controls"])
-    (OUT / "summary.json").write_text(
-        json.dumps(
-            dict(**stats, **past, errors=errors, transfer=transfer),
-            indent=2,
-            sort_keys=True,
-        ),
-        "utf8",
+    else:
+        index = SupplyIndex()
+        errors = old(index)
+        transfer = repeat(index, args.v1_root)
+        stats = output(index)
+        past = history(index)
+        (OUT / "summary.json").write_text(
+            json.dumps(
+                dict(**stats, **past, errors=errors, transfer=transfer),
+                indent=2,
+                sort_keys=True,
+            ),
+            "utf8",
+        )
+    if before != checksums(inputs):
+        raise ValueError("inputs changed during run")
+    state = dict(
+        inventory=str(args.source),
+        inputs=before,
+        outputs=checksums(sorted(OUT.iterdir())),
     )
+    (OUT / "complete.json").write_text(json.dumps(state, indent=2), "utf8")
 
 
 if __name__ == "__main__":

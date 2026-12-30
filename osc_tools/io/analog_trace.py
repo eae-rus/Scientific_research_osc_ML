@@ -73,7 +73,7 @@ def single_rate_fields(line, *, ekra_ndr=False):
     return rate, count
 
 
-def analog_view(cfg, dat, *, inspect_zero_rates=False, ekra_ndr=False):
+def analog_view(cfg, dat, *, inspect_zero_rates=False, ekra_ndr=False, include_codes=False):
     for encoding in ("utf-8-sig", "cp1251", "cp866"):
         try:
             lines = cfg.decode(encoding).splitlines()
@@ -115,7 +115,8 @@ def analog_view(cfg, dat, *, inspect_zero_rates=False, ekra_ndr=False):
     scaled = values.astype(np.float64) * slopes + offsets
     fields = [[v.strip() for v in row] for row in channels]
     header = (fmt, float(rate), multiplier, sections, _stamp(lines[offset+3]), _stamp(lines[offset+4]))
-    return encoding, fields, header, clock, scaled
+    view = encoding, fields, header, clock, scaled
+    return (*view, values) if include_codes else view
 
 
 def _clock_evidence(header, clock, other, ticks):

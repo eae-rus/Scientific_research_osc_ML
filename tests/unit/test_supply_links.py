@@ -99,3 +99,121 @@ def test_dfr_folder_names():
     v = i.add("old", "a", folder("a/name"))
     assert v == i.add("new", "b", folder("b/name"))
     assert v != i.add("new", "b", folder("b/other"))
+
+
+def test_repeat_resume_and_integrity(tmp_path):
+    from osc_tools.io.collection import collect
+    from scripts.plan_links import repeat
+
+    source = tmp_path / "source"
+    source.mkdir()
+    out = tmp_path / "out"
+    job = dict(roots={"raw": str(source)}, destination=str(out), device="test")
+    for stem in ("first", "alias"):
+        (source / f"{stem}.cfg").write_bytes(b"cfg")
+        (source / f"{stem}.dat").write_bytes(b"dat")
+    first = collect(job)
+    a, b = SupplyIndex(), SupplyIndex()
+    repeat(a, out, first)
+    second = collect(job, resume=first["run_id"])
+    repeat(b, out, second)
+    assert first["counts"]["copied"] == second["counts"]["verified"] == 1
+    assert a.versions == b.versions and a.origins == b.origins
+    assert len(next(iter(a.origins.values()))) == 2
+    journal = out / "journals" / (second["attempt"] + ".jsonl")
+    original = journal.read_bytes()
+    journal.write_bytes(original.replace(b'": "', b'":  "', 1))
+    with pytest.raises(ValueError, match="checksum"):
+        repeat(SupplyIndex(), out, second)
+
+
+def test_failed_copy_cannot_publish_alias(tmp_path, monkeypatch):
+    from osc_tools.io.collection import collect
+    from scripts.plan_links import repeat
+
+    src = tmp_path / "src"
+    src.mkdir()
+    for stem in ("a", "b"):
+        (src / f"{stem}.cfg").write_bytes(b"header")
+        (src / f"{stem}.dat").write_bytes(b"data")
+
+    def fail(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("osc_tools.io.collection.shutil.copyfile", fail)
+    out = tmp_path / "out"
+    summary = collect(
+        dict(roots={"test": str(src)}, destination=str(out), device="test")
+    )
+    assert summary["counts"]["aliases"] == 1
+    idx = SupplyIndex()
+    with pytest.raises(ValueError, match="unbound"):
+        repeat(idx, out, summary)
+    assert not idx.versions
+
+
+def test_help_without_private_config(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[2]))
+    result = subprocess.run(
+        [sys.executable, "-B", "-m", "scripts.plan_links", "--help"],
+        cwd=tmp_path,
+        capture_output=True,
+    )
+    assert result.returncode == 0 and b"--candidates" in result.stdout
+
+
+def test_binary32_codes_and_ticks():
+    import struct
+    from osc_tools.io.analog_trace import analog_view, analog_fingerprint
+
+    cfg = (
+        b"DEMO,REC,1999\n1,1A,0D\n1,I,A,,A,1,0,0,-1,1,1,1,S\n"
+        b"50\n1\n1000,2\n01/01/2000,00:00:00.000000\n"
+        b"01/01/2000,00:00:00.001000\nBINARY32\n1\n"
+    )
+    fingerprints = []
+    for n in (16777216, 16777217):
+        dat = struct.pack("<IIiIIi", 1, 0, n, 2, 1234, 20)
+        _, _, _, clock, scaled, raw = analog_view(cfg, dat, include_codes=True)
+        assert raw[0, 0] == scaled[0, 0] == n and clock[1, 1] == 1234
+        fingerprints.append(analog_fingerprint(raw.T))
+    assert fingerprints[0] != fingerprints[1]
+
+
+def test_si_comparison_preserves_clock_and_units():
+    from types import SimpleNamespace as NS
+    import numpy as np
+    from scripts.plan_links import evidence
+
+    m = NS(primary=1, secondary=1, pors="P", unit="V", a=0.01)
+    t = NS(
+        cfg=NS(analog_channels=[m]),
+        analog=[np.array([1000.0, 2000.0])],
+        time=np.array([0.0, 0.001]),
+        status=[],
+        analog_channel_ids=["U"],
+        status_channel_ids=[],
+        start_timestamp=0,
+        trigger_timestamp=0,
+    )
+    from datetime import datetime
+
+    t.start_timestamp = t.trigger_timestamp = datetime(2000, 1, 1)
+    row = "1,U,A,,кВ,0.001,0,0,0,0,1,1,P".split(",")
+    stamp = (t.start_timestamp, None)
+    view = (
+        [row],
+        ("ASCII", 1000, 1, 1, stamp, stamp),
+        np.array([[1, 0], [2, 1234]]),
+        np.array([[1.0], [2.0]]),
+        np.array([[1000], [2000]]),
+        None,
+    )
+    evidence_row = evidence(t, view)
+    assert evidence_row["primary_exact"] and evidence_row["grid_error_us"] == 234
+    row[4] = "unknown"
+    assert not evidence(t, view)["primary_close"]
