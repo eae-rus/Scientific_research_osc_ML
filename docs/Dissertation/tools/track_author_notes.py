@@ -86,8 +86,8 @@ def main():
              ROOT/'planning/sources/PDR-05/limitations_and_comments.md',
              ROOT/'manuscript/chapters/ch03_dataset_preparation/sec07_earth_fault_subset.tex',
              *sorted((ROOT/'manuscript/chapters/ch04_statistical_analysis').glob('*.tex')),
-             ROOT/'manuscript/chapters/ch05_ml_adaptive_algorithms/chapter.tex',
-             *sorted((ROOT/'manuscript/chapters/ch05_ml_adaptive_algorithms').glob('sec*.tex'))]
+             ROOT/'manuscript/chapters/ch05/chapter.tex',
+             *sorted((ROOT/'manuscript/chapters/ch05').glob('sec*.tex'))]
     registry_path = ROOT/'review/issues/author_annotations.json'
     registry = json.loads(registry_path.read_text(encoding='utf-8')) if registry_path.exists() else {'schema_version':1,'notes':[]}
     disposition_path = ROOT/'review/issues/author_note_dispositions.json'
