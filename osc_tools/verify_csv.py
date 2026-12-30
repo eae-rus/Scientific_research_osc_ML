@@ -4,7 +4,62 @@ import argparse
 import csv
 import json
 from collections import Counter
+from itertools import zip_longest
 from pathlib import Path, PurePosixPath, PureWindowsPath
+
+
+def compare_csv_layout(before, after, *, delimiter=","):
+    """Compare historical consumer headers and ordered (file_name, sample) keys.
+
+    Read raw headers before a dataframe reader can rename duplicates. Values and
+    labels are deliberately outside this comparison. Row numbers start at one
+    after the header. Memory grows with the number of files, not samples.
+    """
+
+    def open_rows(stream):
+        reader = csv.reader(stream, delimiter=delimiter, strict=True)
+        header = next(reader, [])
+        if any(header.count(name) != 1 for name in ("file_name", "sample")):
+            raise ValueError("need exactly one file_name and sample column")
+        return header, reader
+
+    def keys(header, reader, counts):
+        file_index, sample_index = header.index("file_name"), header.index("sample")
+        for number, row in enumerate(reader, 1):
+            if len(row) != len(header) or not row[file_index] or not row[sample_index]:
+                raise ValueError(f"invalid consumer row {number}")
+            counts[row[file_index]] += 1
+            yield row[file_index], row[sample_index]
+
+    left, right = Counter(), Counter()
+    first = None
+    differences = 0
+    with (
+        Path(before).open(encoding="utf-8-sig", newline="") as source,
+        Path(after).open(encoding="utf-8-sig", newline="") as target,
+    ):
+        old, old_rows = open_rows(source)
+        new, new_rows = open_rows(target)
+        pairs = zip_longest(keys(old, old_rows, left), keys(new, new_rows, right))
+        for number, (a, b) in enumerate(pairs, 1):
+            if a != b:
+                differences += 1
+                if first is None:
+                    first = {"row": number, "before": a, "after": b}
+    a_cols, b_cols = Counter(old), Counter(new)
+    return {
+        "same_header": old == new,
+        "removed": dict(a_cols - b_cols),
+        "added": dict(b_cols - a_cols),
+        "duplicates_before": {k: v for k, v in a_cols.items() if v > 1},
+        "duplicates_after": {k: v for k, v in b_cols.items() if v > 1},
+        "rows_before": left.total(),
+        "rows_after": right.total(),
+        "missing_by_file": dict(left - right),
+        "extra_by_file": dict(right - left),
+        "key_mismatches": differences,
+        "first_mismatch": first,
+    }
 
 
 def _check_ledger(path, expected):

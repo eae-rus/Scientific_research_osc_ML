@@ -14,9 +14,37 @@ class Nominal:
     bus: int
     quantity: str
     ps: str
-    base: float
+    base: float | str
     status: str
     origin: str
+
+
+def _ps(value):
+    return value.upper() if value in ("p", "s", "P", "S") else None
+
+
+def _divisor(row):
+    if isinstance(row.base, bool) or row.quantity not in FACTORS:
+        return None
+    try:
+        value = FACTORS[row.quantity] * float(row.base)
+    except (ValueError, TypeError, OverflowError):
+        return None
+    return value if value > 0 and isfinite(value) else None
+
+
+def scale_issues(row, cfg_ps):
+    """Report simultaneous causes even when the status already denies use."""
+    if _ps(row.ps) is None:
+        yield "missing_ps" if not row.ps else "unknown_ps"
+    if _ps(cfg_ps) is None:
+        yield "unknown_cfg_ps"
+    elif _ps(row.ps) is not None and _ps(row.ps) != _ps(cfg_ps):
+        yield "ps_mismatch"
+    if type(row.bus) is not int or row.bus < 0 or row.quantity not in FACTORS:
+        yield "unknown_assignment"
+    elif _divisor(row) is None:
+        yield "missing_base" if row.base in (None, "") else "invalid_base"
 
 
 @dataclass(frozen=True)
@@ -85,17 +113,12 @@ class NominalIndex:
             or row.bus != bus
             or row.quantity != quantity
             or quantity not in FACTORS
-            or row.ps not in ("P", "S")
-            or row.ps != channel["ps"]
+            or _ps(row.ps) is None
+            or _ps(row.ps) != _ps(channel["ps"])
         ):
             return "scale", None
-        if isinstance(row.base, bool):
-            return "base", None
-        try:
-            divisor = FACTORS[quantity] * float(row.base)
-        except (ValueError, TypeError, OverflowError):
-            return "base", None
-        if divisor <= 0 or not isfinite(divisor):
+        divisor = _divisor(row)
+        if divisor is None:
             return "base", None
         result = []
         for value in values:
