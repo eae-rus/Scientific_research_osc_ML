@@ -20,12 +20,12 @@ import polars as pl
 import numpy as np
 from pathlib import Path
 from typing import List, Optional, Dict, Tuple
+from collections.abc import Iterator
 from tqdm import tqdm
 
 from osc_tools.ml.labels import clean_labels, add_base_labels, get_target_columns, get_ml_columns
 from osc_tools.features.phasor import sliding_window_fft
-from osc_tools.features.phasor import calculate_symmetrical_components, calculate_power
-from osc_tools.features.polar import calculate_polar_features
+from osc_tools.features import feature_frame as features
 
 
 class DatasetManager:
@@ -46,11 +46,11 @@ class DatasetManager:
     NORM_COEF_CSV = "norm_coef_all_v1.4.csv"
     
     # Параметры FFT
-    FFT_WINDOW = 32  # 20мс при 1600 Гц (1 период 50 Гц)
-    SAMPLING_RATE = 1600
+    FFT_WINDOW = features.FFT_WINDOW  # 20мс при 1600 Гц (1 период 50 Гц)
+    SAMPLING_RATE = features.SAMPLING_RATE
     
     # Аналоговые колонки (стандартизированные имена)
-    ANALOG_COLS_RAW = ['IA', 'IB', 'IC', 'IN', 'UA', 'UB', 'UC', 'UN']
+    ANALOG_COLS_RAW = list(features.RAW_CHANNELS)
     
     def __init__(self, data_dir: str, norm_coef_path: Optional[str] = None):
         """
@@ -353,7 +353,7 @@ class DatasetManager:
 
     def _harmonic_suffix(self, harmonic_idx: int) -> str:
         """Возвращает суффикс для гармоники (h=1 без суффикса)."""
-        return "" if harmonic_idx == 1 else f"_h{harmonic_idx}"
+        return features.harmonic_suffix(harmonic_idx)
     
     def _compute_symmetric_components(
         self, 
@@ -456,232 +456,38 @@ class DatasetManager:
             except Exception as e:
                 print(f"  Предупреждение: не удалось загрузить коэффициенты: {e}")
         
-        # Имена колонок для расчётных признаков
-        phase_polar_names: List[str] = []
-        phase_complex_names: List[str] = []
-        symmetric_rect_names: List[str] = []
-        symmetric_polar_names: List[str] = []
-        power_names = ['P_IA', 'Q_IA', 'P_IB', 'Q_IB', 'P_IC', 'Q_IC', 'P_IN', 'Q_IN']
-        alpha_beta_names = ['I_alpha', 'I_beta', 'I_zero', 'U_alpha', 'U_beta', 'U_zero']
+        def legacy_groups() -> Iterator[tuple[pl.DataFrame, np.ndarray, np.ndarray]]:
+            # Обрабатываем по файлам для прогресса
+            unique_files = test_df['file_name'].unique().to_list()
+            print(f"  Обработка {len(unique_files)} файлов...")
 
-        for ch in ['IA', 'IB', 'IC', 'IN', 'UA', 'UB', 'UC', 'UN']:
-            for h in range(1, num_harmonics + 1):
-                suffix = self._harmonic_suffix(h)
-                phase_polar_names.append(f'{ch}{suffix}_mag')
-                if (not phase_polar_h1_angle_only) or h == 1:
-                    phase_polar_names.append(f'{ch}{suffix}_angle')
-                phase_complex_names.extend([f'{ch}{suffix}_re', f'{ch}{suffix}_im'])
-            
-        for comp in ['I1', 'I2', 'I0', 'U1', 'U2', 'U0']:
-            for h in range(1, num_harmonics + 1):
-                suffix = self._harmonic_suffix(h)
-                symmetric_rect_names.extend([f'{comp}{suffix}_re', f'{comp}{suffix}_im'])
-                symmetric_polar_names.extend([f'{comp}{suffix}_mag', f'{comp}{suffix}_angle'])
-        
-        # Обрабатываем по файлам для прогресса
-        unique_files = test_df['file_name'].unique().to_list()
-        print(f"  Обработка {len(unique_files)} файлов...")
-        
-        all_rows = []
-        
-        for fname in tqdm(unique_files, desc="Предрасчёт признаков"):
-            file_data = test_df.filter(pl.col('file_name') == fname)
-            n_points = len(file_data)
-            
-            # Извлекаем сырые аналоговые данные
-            raw_values = file_data.select(analog_cols).to_numpy().astype(np.float32)
-            
-            # Заполняем NaN нулями
-            raw_values = np.nan_to_num(raw_values, nan=0.0)
-            
-            # Определяем каналы, физически отсутствующие в осциллограмме
-            # (полностью нулевые → FFT и все производные будут нулевыми)
-            missing_ch = np.all(np.abs(raw_values) < 1e-10, axis=0)  # (8,)
-            i_phases_missing = np.any(missing_ch[:3])   # IA, IB, IC
-            u_phases_missing = np.any(missing_ch[4:7])  # UA, UB, UC
-            
-            # Применяем нормализацию (если доступна)
-            if norm_df is not None:
-                raw_values = self._apply_normalization(raw_values, fname, norm_df)
-            
-            # Вычисляем фазоры для всех 8 каналов (несколько гармоник)
-            phasors: List[np.ndarray] = []
-            for i in range(8):
-                p = sliding_window_fft(raw_values[:, i], self.FFT_WINDOW, num_harmonics)
-                p = np.nan_to_num(p, nan=0.0, posinf=0.0, neginf=0.0).astype(np.complex64)
-                phasors.append(p)
-            
-            # Phase Polar: magnitude и относительный angle (опора UA/IA на 1-й гармонике)
-            complex_features = np.stack(phasors, axis=1)  # (Time, 8, H)
-            time_steps = complex_features.shape[0]
-            complex_features_flat = complex_features.reshape(time_steps, 8 * num_harmonics)
-            
-            ua_phasor = phasors[4][:, 0]
-            ia_phasor = phasors[0][:, 0]
-            ua_mag = np.nanmean(np.abs(ua_phasor))
-            if ua_mag > 1e-4:
-                ref_phasor = ua_phasor
-            else:
-                ia_mag = np.nanmean(np.abs(ia_phasor))
-                ref_phasor = ia_phasor if ia_mag > 1e-4 else None
-            
-            phase_polar = calculate_polar_features(complex_features_flat, ref_phasor)
-            phase_polar = np.nan_to_num(phase_polar, nan=0.0, posinf=0.0, neginf=0.0)
+            for fname in tqdm(unique_files, desc="Предрасчёт признаков"):
+                file_data = test_df.filter(pl.col('file_name') == fname)
 
-            # Маркируем отсутствующие каналы в phase_polar значением NaN
-            _H = num_harmonics
-            for _ch in range(8):
-                if missing_ch[_ch]:
-                    phase_polar[:, _ch * 2 * _H : (_ch + 1) * 2 * _H] = np.nan
+                # Извлекаем сырые аналоговые данные
+                raw_values = file_data.select(analog_cols).to_numpy().astype(np.float32)
 
-            if phase_polar_h1_angle_only:
-                phase_polar_reduced_list: List[np.ndarray] = []
-                for sig_idx in range(8):
-                    for harm_idx in range(num_harmonics):
-                        flat_idx = sig_idx * num_harmonics + harm_idx
-                        mag_col = 2 * flat_idx
-                        angle_col = mag_col + 1
-                        phase_polar_reduced_list.append(phase_polar[:, mag_col])
-                        if harm_idx == 0:
-                            phase_polar_reduced_list.append(phase_polar[:, angle_col])
-                phase_polar = np.stack(phase_polar_reduced_list, axis=1)
-            
-            # Phase Complex: Re/Im для каждого канала и гармоники
-            phase_complex_list = []
-            for i in range(8):
-                for h in range(num_harmonics):
-                    phase_complex_list.append(phasors[i][:, h].real)
-                    phase_complex_list.append(phasors[i][:, h].imag)
-            phase_complex = np.stack(phase_complex_list, axis=1).astype(np.float32)
-            phase_complex = np.nan_to_num(phase_complex, nan=0.0, posinf=0.0, neginf=0.0)
-            
-            # Маркируем отсутствующие каналы в phase_complex
-            for _ch in range(8):
-                if missing_ch[_ch]:
-                    phase_complex[:, _ch * 2 * _H : (_ch + 1) * 2 * _H] = np.nan
-            
-            # Symmetric Components (комплексные значения)
-            i1, i2, i0 = calculate_symmetrical_components(phasors[0], phasors[1], phasors[2])
-            if not np.allclose(raw_values[:, 3], 0):
-                i0 = phasors[3] / 3
-            
-            u1, u2, u0 = calculate_symmetrical_components(phasors[4], phasors[5], phasors[6])
-            if not np.allclose(raw_values[:, 7], 0):
-                u0 = phasors[7] / 3
-            
-            components = [i1, i2, i0, u1, u2, u0]
-            
-            # Symmetric Rect (Re/Im)
-            symmetric_rect_list = []
-            for comp in components:
-                for h in range(num_harmonics):
-                    symmetric_rect_list.append(comp[:, h].real)
-                    symmetric_rect_list.append(comp[:, h].imag)
-            symmetric_rect = np.stack(symmetric_rect_list, axis=1).astype(np.float32)
-            symmetric_rect = np.nan_to_num(symmetric_rect, nan=0.0, posinf=0.0, neginf=0.0)
-            
-            # Маркируем симм. составляющие: I1/I2/I0 зависят от 3 фаз тока,
-            # U1/U2/U0 — от 3 фаз напряжения
-            if i_phases_missing:
-                symmetric_rect[:, :3 * 2 * _H] = np.nan
-            if u_phases_missing:
-                symmetric_rect[:, 3 * 2 * _H:] = np.nan
-            
-            # Symmetric Polar (Mag/Angle)
-            symmetric_complex = np.stack(components, axis=1)  # (Time, 6, H)
-            symmetric_complex_flat = symmetric_complex.reshape(time_steps, 6 * num_harmonics)
-            symmetric_polar = calculate_polar_features(symmetric_complex_flat, ref_phasor)
-            symmetric_polar = np.nan_to_num(symmetric_polar, nan=0.0, posinf=0.0, neginf=0.0)
+                # Заполняем NaN нулями
+                raw_values = np.nan_to_num(raw_values, nan=0.0)
 
-            # Маркируем симм. составляющие (полярные)
-            if i_phases_missing:
-                symmetric_polar[:, :3 * 2 * _H] = np.nan
-            if u_phases_missing:
-                symmetric_polar[:, 3 * 2 * _H:] = np.nan
+                # Определяем каналы, физически отсутствующие в осциллограмме
+                # (полностью нулевые → FFT и все производные будут нулевыми)
+                missing_ch = np.all(np.abs(raw_values) < 1e-10, axis=0)  # (8,)
+                # Применяем нормализацию (если доступна)
+                if norm_df is not None:
+                    raw_values = self._apply_normalization(raw_values, fname, norm_df)
 
-            # Power (P/Q) для пар IA/UA, IB/UB, IC/UC, IN/UN
-            power_features = []
-            for i_idx, u_idx in zip(range(4), range(4, 8)):
-                i_phasor = phasors[i_idx][:, 0]
-                u_phasor = phasors[u_idx][:, 0]
-                _, p_act, q_react = calculate_power(u_phasor, i_phasor)
-                power_features.append(np.stack([p_act, q_react], axis=1))
-            power_data = np.concatenate(power_features, axis=1).astype(np.float32)
-            power_data = np.nan_to_num(power_data, nan=0.0, posinf=0.0, neginf=0.0)
+                yield file_data, raw_values, missing_ch
 
-            # Маркируем мощности для отсутствующих каналов
-            for _pair, (_i, _u) in enumerate(zip(range(4), range(4, 8))):
-                if missing_ch[_i] or missing_ch[_u]:
-                    power_data[:, _pair * 2 : _pair * 2 + 2] = np.nan
-
-            # Alpha-Beta (для токов и напряжений)
-            a_i, b_i, c_i = raw_values[:, 0], raw_values[:, 1], raw_values[:, 2]
-            i_alpha = (2 / 3) * (a_i - 0.5 * b_i - 0.5 * c_i)
-            i_beta = (2 / 3) * (np.sqrt(3) / 2 * (b_i - c_i))
-            i_zero = (1 / 3) * (a_i + b_i + c_i)
-
-            a_u, b_u, c_u = raw_values[:, 4], raw_values[:, 5], raw_values[:, 6]
-            u_alpha = (2 / 3) * (a_u - 0.5 * b_u - 0.5 * c_u)
-            u_beta = (2 / 3) * (np.sqrt(3) / 2 * (b_u - c_u))
-            u_zero = (1 / 3) * (a_u + b_u + c_u)
-
-            alpha_beta = np.stack([i_alpha, i_beta, i_zero, u_alpha, u_beta, u_zero], axis=1).astype(np.float32)
-            alpha_beta = np.nan_to_num(alpha_beta, nan=0.0, posinf=0.0, neginf=0.0)
-            
-            # Маркируем alpha-beta для отсутствующих фаз
-            if i_phases_missing:
-                alpha_beta[:, :3] = np.nan
-            if u_phases_missing:
-                alpha_beta[:, 3:] = np.nan
-            
-            # Извлекаем метки
-            labels = file_data.select(target_cols + ml_cols).to_numpy()
-            
-            # Извлекаем метаданные
-            samples = file_data['sample'].to_numpy()
-            file_names = file_data['file_name'].to_list()
-            
-            # Собираем все данные для этого файла
-            for idx in range(n_points):
-                row = {
-                    'sample': int(samples[idx]),
-                    'file_name': file_names[idx],
-                }
-                # Raw (8)
-                for j, col in enumerate(['IA', 'IB', 'IC', 'IN', 'UA', 'UB', 'UC', 'UN']):
-                    row[col] = float(raw_values[idx, j])
-                # Phase Polar (16 * H)
-                for j, col in enumerate(phase_polar_names):
-                    row[col] = float(phase_polar[idx, j])
-                # Symmetric Rect (12 * H)
-                for j, col in enumerate(symmetric_rect_names):
-                    row[col] = float(symmetric_rect[idx, j])
-                # Symmetric Polar (12 * H)
-                for j, col in enumerate(symmetric_polar_names):
-                    row[col] = float(symmetric_polar[idx, j])
-                # Phase Complex (16 * H)
-                for j, col in enumerate(phase_complex_names):
-                    row[col] = float(phase_complex[idx, j])
-                # Power (8)
-                for j, col in enumerate(power_names):
-                    row[col] = float(power_data[idx, j])
-                # Alpha-Beta (6)
-                for j, col in enumerate(alpha_beta_names):
-                    row[col] = float(alpha_beta[idx, j])
-                # Labels
-                for j, col in enumerate(target_cols + ml_cols):
-                    row[col] = int(labels[idx, j])
-                
-                all_rows.append(row)
-        
-        # Создаём DataFrame и сохраняем
+        result_df = features.feature_frame(
+            legacy_groups(), ml_cols, num_harmonics, phase_polar_h1_angle_only, self.FFT_WINDOW
+        )
         print("  Сохранение CSV...")
-        result_df = pl.DataFrame(all_rows)
         result_df.write_csv(output_path)
-        
+
         print(f"[DatasetManager] Сохранено {len(result_df):,} строк в {output_path.name}")
         print(f"  Структура: {result_df.shape[1]} колонок")
-        
+
         # Выводим информацию о колонках
         print(f"  - Метаданные: sample, file_name")
         print(f"  - Raw аналоговые (8): IA...UN")
@@ -695,9 +501,9 @@ class DatasetManager:
         print("  - Power (8): P/Q для IA/IB/IC/IN")
         print("  - Alpha-Beta (6): I_alpha/I_beta/I_zero, U_alpha/U_beta/U_zero")
         print(f"  - Метки ({len(target_cols + ml_cols)}): Target_*, ML_*")
-        
+
         return output_path
-    
+
     def _apply_normalization(
         self, 
         raw_values: np.ndarray, 
@@ -825,7 +631,7 @@ class DatasetManager:
             return ['P_IA', 'Q_IA', 'P_IB', 'Q_IB', 'P_IC', 'Q_IC', 'P_IN', 'Q_IN']
 
         elif feature_mode == 'alpha_beta':
-            return ['I_alpha', 'I_beta', 'I_zero', 'U_alpha', 'U_beta', 'U_zero']
+            return list(features.CLARKE_CHANNELS)
         
         else:
             raise ValueError(f"Неизвестный feature_mode: {feature_mode}")

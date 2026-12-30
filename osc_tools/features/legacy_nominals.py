@@ -1,7 +1,7 @@
 """Read-only checks of legacy normalization rows against explicit physical positions."""
 
 import csv
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -73,11 +73,17 @@ class LegacyNominals:
     def lookup(self, name):
         return self._rows.get(name.casefold())
 
-    def check(self, name, record, assignments, *, allowed, exclusions=None):
-        """Bind one H to one verified record. Preserve every source field for audit."""
+    def index_for(
+        self,
+        name: str,
+        version: str,
+        assignments: Mapping[tuple[str, int], tuple[int, str]],
+        *,
+        allowed: Iterable[str],
+    ) -> NominalIndex:
+        """Scope the index to one historical H, even for identical pair hashes."""
         source = self.lookup(name)
         rows = []
-        version = record["version"]
         for (key, position), (bus, quantity) in assignments.items():
             if key != version:
                 raise ValueError("assignment belongs to another version")
@@ -97,7 +103,20 @@ class LegacyNominals:
                 )
             )
         # Two H can legitimately share a version yet have different coefficients.
-        index = NominalIndex(rows, allowed=allowed)
+        return NominalIndex(rows, allowed=allowed)
+
+    def check(
+        self,
+        name: str,
+        record: dict,
+        assignments: Mapping[tuple[str, int], tuple[int, str]],
+        *,
+        allowed: Iterable[str],
+        exclusions: dict | None = None,
+    ) -> Iterable[LegacyCheck]:
+        """Bind one H to one verified record. Preserve every source field for audit."""
+        source = self.lookup(name)
+        index = self.index_for(name, record["version"], assignments, allowed=allowed)
         for result in index.normalize_records(
             [record], assignments, exclusions=exclusions
         ):
