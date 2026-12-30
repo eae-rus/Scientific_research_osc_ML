@@ -1,0 +1,32 @@
+{
+  "roots": {
+    "work27": "/example/roots/work27",
+    "release13": "/example/roots/release13",
+    "october": "/example/roots/october"
+  },
+  "waves": [
+    "/example/waves/0",
+    "/example/waves/1",
+    "/example/waves/2",
+    "/example/waves/3"
+  ],
+  "labels": {
+    "common": "/example/labels/common",
+    "spef": "/example/labels/spef",
+    "confirmed": "/example/labels/confirmed",
+    "starts": "/example/labels/starts"
+  },
+  "tables": {
+    "A": "/example/tables/A",
+    "B": "/example/tables/B",
+    "D": "/example/tables/D",
+    "norm": "/example/tables/norm",
+    "objects": "/example/tables/objects",
+    "recorders": "/example/tables/recorders",
+    "renames": "/example/tables/renames"
+  },
+  "dictionaries": [
+    "/example/dictionary.json"
+  ],
+  "export_folder": "legacy_exports"
+}
