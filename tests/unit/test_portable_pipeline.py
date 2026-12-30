@@ -230,3 +230,48 @@ def test_light_wheel_in_external_project(tmp_path):
         cwd=target,
         timeout=30,
     )
+
+
+@pytest.mark.parametrize("defect", ["cfg", "hdr", "size", "path", "sidecar", "repeat"])
+def test_verify_component_links(package, defect):
+    folder = package / "batch"
+    (package / "sample/demo.hdr").write_bytes(b"sidecar")
+    data = run_002(package / "sample", ({}, {}), destination=folder, wide=True)
+    row = data["decisions"][0]
+    components = {part["role"]: part for part in row["components"]}
+    if defect in ("cfg", "hdr"):
+        components["." + defect]["sha256"] = "0" * 64
+    elif defect == "size":
+        components[".dat"]["size"] += 1
+    elif defect == "sidecar":
+        components[".hdr"]["path"] = "elsewhere/demo.hdr"
+    elif defect == "path":
+        row["dat"] = "other.dat"
+    else:
+        data["decisions"].append(row)
+    (folder / "inventory.json").write_text(json.dumps(data), encoding="utf8")
+    with pytest.raises(ValueError, match="occurrence"):
+        verify_batch(folder)
+
+
+def test_same_dat_different_cfg_and_time_report(package):
+    cfg = package / "sample/demo.cfg"
+    dat = cfg.with_suffix(".dat")
+    dat.write_bytes(dat.read_bytes().replace(b"2,1000,", b"2,3200,"))
+    cfg.with_name("scaled.cfg").write_bytes(
+        cfg.read_bytes().replace(b",A,1,0,0,", b",A,3,0,0,")
+    )
+    cfg.with_name("scaled.dat").write_bytes(dat.read_bytes())
+    folder = package / "batch"
+    data = run_002(package / "sample", ({}, {}), destination=folder, wide=True)
+    records = data["records"]
+    assert len(records) == 2
+    assert len({r["dat_hash"] for r in records}) == 1
+    assert len({r["version"] for r in records}) == 2
+    with (folder / "wide/samples.csv").open(encoding="utf8", newline="") as f:
+        assert [float(row["I"]) for row in csv.DictReader(f)] == [1, 2, 3, 6]
+    report = verify_batch(folder, clocks=True)
+    assert report["occurrences"] == {"copied": 2}
+    assert set(report["clocks"]) == {r["version"] for r in records}
+    for timing in report["clocks"].values():
+        assert timing["max_reader_error_us"] == pytest.approx(2200, abs=0.001)

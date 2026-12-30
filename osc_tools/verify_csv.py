@@ -4,7 +4,7 @@ import argparse
 import csv
 import json
 from collections import Counter
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 
 def _check_ledger(path, expected):
@@ -23,7 +23,7 @@ def _check_ledger(path, expected):
             raise ValueError("extra positions")
 
 
-def verify_csv(records, folder, *, exclusions=None):
+def verify_csv(records, folder, *, exclusions=None, clocks=False):
     """Compare every exported field to the reader, without loading the CSV into memory."""
     from .io.position_csv import _layout, _read_record
 
@@ -35,6 +35,7 @@ def verify_csv(records, folder, *, exclusions=None):
     for entry in ledger:
         if entry["included"]:
             by_version[entry["version"]][entry["column"]] = entry
+    timing = {}
     total = values = 0
     with (folder / "samples.csv").open(encoding="utf8", newline="") as stream:
         reader = csv.reader(stream, strict=True)
@@ -42,7 +43,11 @@ def verify_csv(records, folder, *, exclusions=None):
             raise ValueError("CSV header mismatch")
         for item in records:
             version = item["version"]
-            record = _read_record(item, originals)
+            decoded = _read_record(item, originals)
+            record = decoded.record
+            if clocks:
+                timing[version] = _timing(decoded)
+            del decoded
             columns = by_version[version]
             # Look up the physical coordinates independently of the writer's array list.
             expected = {"Time": record.time}
@@ -74,6 +79,7 @@ def verify_csv(records, folder, *, exclusions=None):
         if next(reader, None) is not None:
             raise ValueError("extra CSV rows")
     return {
+        **({"clocks": timing} if clocks else {}),
         "versions": len(records),
         "samples": total,
         "values": values,
@@ -82,8 +88,94 @@ def verify_csv(records, folder, *, exclusions=None):
     }
 
 
-def verify_batch(folder):
+def _timing(decoded):
+    """Keep ideal CFG time, serialized reader time and DAT ticks distinct."""
+    import numpy as np
+
+    cfg, rec, audit, ticks = decoded
+    tick_us = cfg.multiplier * 10 ** (6 - cfg.precision)
+    delta = np.abs(ticks * tick_us - np.asarray(rec.time, dtype=float) * 1e6)
+    index = int(delta.argmax())
+    if not np.isfinite(delta[index]) or not np.isfinite(audit["max_error_ticks"] or 0):
+        raise ValueError("non-finite clock difference")
+    return {
+        **audit,
+        "tick_us": tick_us,
+        "max_reader_error_us": float(delta[index]),
+        "reader_error_sample": index + 1,
+    }
+
+
+def compare_projection(original, projected):
+    """Compare digital samples and clocks by position, without claiming event identity.
+
+    Supply two pair_record descriptions. The projected record must refer to
+    the original CFG and carry an explicit map of retained analog positions.
+    """
+    from fractions import Fraction
+
+    import numpy as np
+
+    from .io.position_csv import _read_record
+
+    projection = projected.get("projection")
+    if (
+        not projection
+        or "projection" in original
+        or projection["sha256"] != original["cfg_hash"]
+        or Path(projection["path"]).resolve() != Path(original["output"]).resolve()
+    ):
+        raise ValueError("projection needs the specified original pair")
+    source = _read_record(original, {})
+    copy = _read_record(projected, {projected["version"]: source.cfg})
+    samples = source.record.total_samples
+    if samples != copy.record.total_samples:
+        raise ValueError("different sample counts, cannot compare by position")
+
+    def difference(before, after):
+        changed = np.not_equal(before, after)
+        count = int(np.count_nonzero(changed))
+        return {
+            "different": count,
+            "first_sample": int(changed.argmax()) + 1 if count else None,
+        }
+
+    digital = []
+    for position, (before, after) in enumerate(
+        zip(source.record.status, copy.record.status, strict=True), 1
+    ):
+        result = difference(before, after)
+        if result["different"]:
+            digital.append({"position": position, **result})
+    ticks = difference(source.ticks, copy.ticks)
+    ticks["max_abs_delta"] = None
+
+    def tick_scale(cfg):
+        return Fraction(str(cfg.multiplier)) / 10**cfg.precision
+
+    same_scale = tick_scale(source.cfg) == tick_scale(copy.cfg)
+    if same_scale:
+        # Order before unsigned subtraction to cover the full signed ASCII range.
+        high = np.maximum(source.ticks, copy.ticks).view(np.uint64)
+        low = np.minimum(source.ticks, copy.ticks).view(np.uint64)
+        ticks["max_abs_delta"] = int((high - low).max())
+    return {
+        "original": original["version"],
+        "projected": projected["version"],
+        "samples": samples,
+        "digital_positions": source.cfg.digital,
+        "digital_mismatches": digital,
+        "ticks": ticks,
+        "same_tick_scale": same_scale,
+        "same_rates": source.cfg.rates == copy.cfg.rates,
+        "same_delay": source.cfg.delay_ns == copy.cfg.delay_ns,
+    }
+
+
+def verify_batch(folder, *, clocks=False):
     """Use only files inside this batch. Recorded absolute paths may refer to another PC."""
+    from .io.inventory import _group
+
     folder = Path(folder).resolve(strict=True)
     inventory = json.loads((folder / "inventory.json").read_text(encoding="utf8"))
     records = inventory["records"]
@@ -93,6 +185,7 @@ def verify_batch(folder):
         if (
             item["pair"] != index
             or PureWindowsPath(item["output"]).parts[-3:] != relative.parts
+            or "dat_path" in item
             or "projection" in item
         ):
             raise ValueError(f"invalid 002 output for pair {index}")
@@ -105,6 +198,7 @@ def verify_batch(folder):
 
     statuses = Counter()
     linked = set()
+    paths = set()
     for decision in inventory["decisions"]:
         status = decision["status"]
         statuses[status] += 1
@@ -113,21 +207,51 @@ def verify_batch(folder):
                 raise ValueError("unpublished occurrence in batch")
             continue
         version = decision["version"]
-        (dat,) = [p["sha256"] for p in decision["components"] if p["role"] == ".dat"]
+        components = decision["components"]
+        stem = PurePosixPath(decision["path"]).with_suffix("")
+        for part in components:
+            path = PurePosixPath(part["path"])
+            if (
+                path.parent != stem.parent
+                or path.stem.casefold() != stem.name.casefold()
+                or path.suffix.lower() != part["role"]
+            ):
+                raise ValueError(f"invalid occurrence path for {version}")
+        group = _group("pair", components)
+        roles = {part["role"]: part for part in components}
+        if (
+            not group["complete"]
+            or group.get("component_id") != version
+            or len(roles) != len(components)
+            or roles[".cfg"]["path"] != decision["path"]
+            or roles[".dat"]["path"] != decision["dat"]
+            or decision["path"] in paths
+        ):
+            raise ValueError(f"invalid occurrence components for {version}")
+        paths.add(decision["path"])
+        dat = roles[".dat"]["sha256"]
         if outputs.get(version) != (decision["pair"], decision["output"], dat):
             raise ValueError(f"occurrence mismatch for {version}")
         linked.add(version)
     if linked != set(outputs):
         raise ValueError("unlinked batch record")
-    return {**verify_csv(records, folder / "wide"), "occurrences": dict(statuses)}
+    return {
+        **verify_csv(records, folder / "wide", clocks=clocks),
+        "occurrences": dict(statuses),
+    }
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("batch", type=Path, help="002 folder produced with --wide")
+    parser.add_argument(
+        "--clocks",
+        action="store_true",
+        help="report DAT ticks against CFG and reader time",
+    )
     args = parser.parse_args(argv)
     try:
-        result = verify_batch(args.batch)
+        result = verify_batch(args.batch, clocks=args.clocks)
     except ModuleNotFoundError as exc:
         if exc.name not in {"numpy", "polars"}:
             raise

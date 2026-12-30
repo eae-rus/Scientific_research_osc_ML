@@ -56,6 +56,11 @@ def split_cff(raw: bytes) -> dict[str, bytes]:
 
 def inspect_dat(cfg, raw):
     """Independently check DAT layout and recorded ticks against the piecewise CFG clock."""
+    return _inspect_dat(cfg, raw)[0]
+
+
+def _inspect_dat(cfg, raw):
+    """Keep the raw tick vector for callers that also compare recordings."""
     n = cfg.rates[-1][1]
     if cfg.kind == "ASCII":
         rows = raw.decode("ascii").splitlines()
@@ -84,7 +89,7 @@ def inspect_dat(cfg, raw):
     _require(np.array_equal(clock[:, 0], np.arange(1, n+1)), "nonsequential samples")
     ticks = clock[:, 1].astype(np.int64)
     result = dict(samples=n, first=int(ticks[0]), last=int(ticks[-1]), padding_rows=padding,
-                  increasing=bool(np.all(np.diff(ticks) > 0)), sections=cfg.sections,
+                  increasing=bool(np.all(ticks[1:] > ticks[:-1])), sections=cfg.sections,
                   max_error_ticks=None, error_sample=None)
     if cfg.sections:
         expected = np.empty(n)
@@ -97,7 +102,7 @@ def inspect_dat(cfg, raw):
         error = np.abs(ticks - expected * 10**cfg.precision / cfg.multiplier)
         index = int(error.argmax())
         result.update(max_error_ticks=float(error[index]), error_sample=index+1)
-    return result
+    return result, ticks
 
 
 def pair_paths(path):

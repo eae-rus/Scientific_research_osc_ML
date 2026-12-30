@@ -5,26 +5,41 @@ import json
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import NamedTuple
+
+import numpy as np
 
 from osc_tools.core.channels import channel_map
+from osc_tools.core.comtrade_custom import Comtrade
 
-from .cfg import parse_cfg, validate_projection
-from .comtrade_pair import _read_pair, inspect_dat
+from .cfg import Configuration, parse_cfg, validate_projection
+from .comtrade_pair import _inspect_dat, _read_pair, pair_paths
 
 
 def read_signals(
     cfg_bytes, dat, encoding, *, rows=None, projection=None, original=None
 ):
+    return _decode(cfg_bytes, dat, encoding, rows, projection, original).record
+
+
+class _Decoded(NamedTuple):
+    cfg: Configuration
+    record: Comtrade
+    clock: dict
+    ticks: np.ndarray
+
+
+def _decode(cfg_bytes, dat, encoding, rows, projection, original):
     cfg = parse_cfg(cfg_bytes, encoding, sequential=False)
     if projection is not None:
         _verify_projection(cfg, projection, original)
     if rows is not None:
         _validate_rows(cfg, rows, projection)
-    clock = inspect_dat(cfg, dat)
+    clock, ticks = _inspect_dat(cfg, dat)
     rec = _read_pair(cfg, dat)
     if rec.total_samples != clock["samples"]:
         raise ValueError("reader sample mismatch")
-    return rec
+    return _Decoded(cfg, rec, clock, ticks)
 
 
 def columns_for(rows):
@@ -40,6 +55,9 @@ def columns_for(rows):
 def pair_record(path, version, *, encoding="utf-8-sig", original=None, positions=None):
     """Describe a full pair or a verified analog projection of an original CFG."""
     path = Path(path).resolve(strict=True)
+    dat = path.with_suffix(".dat")
+    if not dat.exists():
+        _, dat = pair_paths(path)
     cfg = path.read_bytes()
     parsed = parse_cfg(cfg, encoding, sequential=False)
     projection = None
@@ -63,8 +81,10 @@ def pair_record(path, version, *, encoding="utf-8-sig", original=None, positions
         "encoding": encoding,
         "rows": rows,
         "cfg_hash": sha256(cfg).hexdigest(),
-        "dat_hash": sha256(path.with_suffix(".dat").read_bytes()).hexdigest(),
+        "dat_hash": sha256(dat.read_bytes()).hexdigest(),
     }
+    if dat.name != path.with_suffix(".dat").name:
+        result["dat_path"] = str(dat)
     if projection is not None:
         result["projection"] = projection
     return result
@@ -190,13 +210,19 @@ def _layout(records, exclusions):
 
 def _read_record(item, originals):
     path = Path(item["output"])
-    cfg, dat = path.read_bytes(), path.with_suffix(".dat").read_bytes()
+    dat_path = Path(item.get("dat_path", path.with_suffix(".dat")))
+    if (
+        dat_path.name.casefold() != path.with_suffix(".dat").name.casefold()
+        or dat_path.parent != path.parent
+    ):
+        raise ValueError("invalid DAT path")
+    cfg, dat = path.read_bytes(), dat_path.read_bytes()
     if (sha256(cfg).hexdigest(), sha256(dat).hexdigest()) != (
         item["cfg_hash"],
         item["dat_hash"],
     ):
         raise ValueError("named pair changed")
-    return read_signals(
+    return _decode(
         cfg,
         dat,
         item["encoding"],
@@ -222,7 +248,7 @@ def export_csv(records, destination, *, exclusions=None):
             writer.writerow(header)
             signal_names = header[2:]
             for item in records:
-                rec = _read_record(item, originals)
+                rec = _read_record(item, originals).record
                 version = item["version"]
                 arrays = {}
                 for name, (kind, pos) in selected[version].items():

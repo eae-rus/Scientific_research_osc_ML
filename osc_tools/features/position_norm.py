@@ -19,6 +19,14 @@ class Nominal:
     origin: str
 
 
+@dataclass(frozen=True)
+class ChannelResult:
+    channel: dict
+    status: str
+    values: list[float] | None
+    candidates: tuple[Nominal, ...]
+
+
 class NominalIndex:
     """Index complete evidence rows. Never merge fields across sources."""
 
@@ -29,16 +37,22 @@ class NominalIndex:
         ):
             raise ValueError("expected explicit nominal statuses")
         self.rows = {}
+        self._conflicts = {}
         for row in rows:
             key = row.version, row.position
             if (
-                not row.version
+                not isinstance(row.version, str)
+                or not row.version.strip()
                 or type(row.position) is not int
                 or row.position < 1
-                or not row.origin
+                or not isinstance(row.origin, str)
+                or not row.origin.strip()
             ):
                 raise ValueError("incomplete nominal identity")
             if key in self.rows and self.rows[key] != row:
+                if key not in self._conflicts:
+                    self._conflicts[key] = [self.rows[key]]
+                self._conflicts[key].append(row)
                 self.rows[key] = None
             else:
                 self.rows[key] = row
@@ -53,7 +67,10 @@ class NominalIndex:
             or channel.get("action") == "defer"
         ):
             return "unresolved", None
-        key = channel["version"], channel["source_position"]
+        position = channel["source_position"]
+        if type(position) is not int or position < 1:
+            raise ValueError("invalid source position")
+        key = channel["version"], position
         if key not in self.rows:
             return "missing", None
         row = self.rows[key]
@@ -72,6 +89,8 @@ class NominalIndex:
             or row.ps != channel["ps"]
         ):
             return "scale", None
+        if isinstance(row.base, bool):
+            return "base", None
         try:
             divisor = FACTORS[quantity] * float(row.base)
         except (ValueError, TypeError, OverflowError):
@@ -88,6 +107,52 @@ class NominalIndex:
                 return "nonfinite", None
             result.append(scaled)
         return ("ok", result) if result else ("empty", None)
+
+    def normalize_records(self, records, assignments, *, exclusions=None):
+        """Yield each analog position in original order, including omitted inputs.
+
+        assignments maps (version, original analog position) to (bus, quantity).
+        Each pair is verified before its first result. No output files are created.
+        """
+        from itertools import groupby
+
+        from osc_tools.io.position_csv import _layout, _read_record
+
+        records = list(records)
+        _, ledger, _, originals = _layout(records, exclusions)
+        remaining = set(assignments)
+        for version, position in remaining:
+            if type(position) is not int or position < 1:
+                raise ValueError("invalid assignment position")
+        for entry in ledger:
+            if entry["kind"] == "A":
+                remaining.discard((entry["version"], entry["source_position"]))
+        if remaining:
+            raise ValueError("assignment outside analog ledger")
+        groups = groupby(ledger, key=lambda row: row["version"])
+        for record, (version, channels) in zip(records, groups, strict=True):
+            analog = _read_record(record, originals).record.analog
+            for channel in channels:
+                if channel["kind"] != "A":
+                    continue
+                key = version, channel["source_position"]
+                row = self.rows.get(key)
+                candidates = (
+                    (row,) if row is not None else tuple(self._conflicts.get(key, ()))
+                )
+                if not channel["included"]:
+                    status, values = "excluded", None
+                elif key not in assignments:
+                    status, values = "unassigned", None
+                else:
+                    bus, quantity = assignments[key]
+                    status, values = self.normalize(
+                        channel,
+                        analog[channel["position"] - 1],
+                        bus=bus,
+                        quantity=quantity,
+                    )
+                yield ChannelResult(channel, status, values, candidates)
 
 
 PARTITIONS = ("train", "validation", "test")

@@ -429,7 +429,49 @@ def test_projection_through_csv(tmp_path):
     assert frame.columns == ["version", "Time", "IA", "IA_2"]
     assert verify_csv([item], tmp_path / "projected")["excluded"] == 1
     assert frame["IA_2"].to_list() == [40, 41]
+    nominals = [
+        Nominal("v", 1, 0, "Ip", "P", 1, "YES", "primary"),
+        Nominal("v", 3, 12, "Ip", "S", 2, "YES_raw", "secondary"),
+    ]
+    index = NominalIndex(nominals, allowed={"YES", "YES_raw"})
+    assignments = {("v", 3): (12, "Ip"), ("v", 1): (0, "Ip")}
+    results = list(index.normalize_records([item], assignments))
+    assert [result.channel for result in results] == ledger
+    assert [result.status for result in results] == ["ok", "excluded", "ok"]
+    assert [result.values for result in results] == [[1, 1.05], None, [1, 1.025]]
+    assert results[-1].candidates == (nominals[-1],)
     source.write_bytes(source.read_bytes().replace(b"demo", b"changed"))
     with pytest.raises(ValueError, match="original CFG changed"):
         export_csv([item], tmp_path / "invalid")
     assert not (tmp_path / "invalid").exists()
+
+
+def test_position_normalization_preserves_evidence(tmp_path):
+    from osc_tools.io.position_csv import pair_record
+
+    cfg = pair(tmp_path)
+    records = [pair_record(cfg, version) for version in ("v", "other")]
+    first = Nominal("v", 1, 1, "Ip", "P", 1, "YES", "source")
+    second = replace(first, base=2, origin="other")
+    assignments = {("v", 1): (1, "Ip"), ("other", 1): (1, "Ip")}
+    exclusions = {("other", "A", 2): "manual"}
+    for order in ([first, second], [second, first]):
+        index = NominalIndex(order, allowed="YES")
+        result = list(
+            index.normalize_records(records, assignments, exclusions=exclusions)
+        )
+        assert [r.status for r in result] == [
+            "conflict",
+            "unassigned",
+            "unassigned",
+            "missing",
+            "excluded",
+            "unassigned",
+        ]
+        assert all(r.values is None for r in result)
+        assert result[0].candidates == tuple(order)
+        assert result[4].channel["exclusion"] == "manual"
+    for key in (("v", True), ("v", 4), ("unknown", 1)):
+        with pytest.raises(ValueError, match="assignment"):
+            list(index.normalize_records(records, {key: (1, "Ip")}))
+    assert [p.name for p in tmp_path.iterdir() if p.is_dir()] == []

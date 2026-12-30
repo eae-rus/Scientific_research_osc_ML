@@ -79,7 +79,7 @@ def build(destination, profile="search"):
             shutil.copyfile(metadata, destination / "pyproject.toml")
             (destination / "digital.csv").write_text(
                 "Key,universal_code\nTrip,TRIP\n", encoding="utf8")
-        versions = {"csv":"csv-3", "pipeline":"pipeline-2", "comtrade":"comtrade-6"}
+        versions = {"csv":"csv-4", "pipeline":"pipeline-3", "comtrade":"comtrade-7"}
         return _package(destination, versions[profile], required, [])
     guide = repo / "notebooks/001_run_search_oscillograms_guide.ipynb"
     book = json.loads(guide.read_text(encoding="utf8"))
@@ -111,7 +111,7 @@ def build(destination, profile="search"):
 def _package(destination, profile, required, optional):
     files = {p.relative_to(destination).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
              for p in sorted(destination.rglob("*")) if p.is_file()}
-    manifest = dict(profile=profile, python="3.12" if profile in ("cfg-3", "csv-3", "pipeline-2") else "3.13", required=required, optional=optional,
+    manifest = dict(profile=profile, python="3.12" if profile.partition("-")[0] in ("cfg", "csv", "pipeline") else "3.13", required=required, optional=optional,
                     files=files)
     (destination / "package.json").write_text(json.dumps(manifest, indent=2), encoding="utf8")
     archive = destination.with_suffix(".zip")
