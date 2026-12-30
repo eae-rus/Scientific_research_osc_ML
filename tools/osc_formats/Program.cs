@@ -14,6 +14,25 @@ internal static class Program
         Console.OutputEncoding = Encoding.UTF8;
         CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
         Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        // One private scratch directory, one synchronous reply per BRS.
+        if (args.Length == 2 && args[0] == "--bresler-stream")
+        {
+            Console.InputEncoding = Encoding.UTF8;
+            if (Directory.Exists(args[1]) || File.Exists(args[1])) return 2;
+            Directory.CreateDirectory(args[1]);
+            string path;
+            while ((path = Console.ReadLine()) != null)
+            {
+                var status = ConvertOne(new[] { "bresler", path, args[1], "false" });
+                Console.WriteLine(status);
+            }
+            return 0;
+        }
+        return ConvertOne(args);
+    }
+
+    private static int ConvertOne(string[] args)
+    {
         try
         {
             if (args.Length != 4 && args.Length != 5)

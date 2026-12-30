@@ -1,6 +1,7 @@
 """Private stage 09 inventory comparison. Never dereference historical paths."""
 
 import argparse
+from contextlib import contextmanager
 from collections import Counter, defaultdict
 import csv
 from hashlib import sha256, md5
@@ -522,9 +523,16 @@ def screen_samples(native, features):
             axis=(1, 2)
         )
 
-    return close(v.astype(float) * factor[:, None, :], x, tol) | close(
-        x * ratio[:, None, :], v * nf, steps + 1e-6
-    )
+    # A failure at the first sample rules out that profile for the entire trace.
+    first = np.isclose(
+        v[0].astype(float) * factor, x[:, 0], atol=tol, rtol=3e-6, equal_nan=True
+    ).all(axis=1)
+    other = np.isclose(
+        x[:, 0] * ratio, v[0] * nf, atol=steps + 1e-6, rtol=3e-6, equal_nan=True
+    ).all(axis=1)
+    first[first] = close(v.astype(float) * factor[first, None, :], x[first], tol[first])
+    other[other] = close(x[other] * ratio[other, None, :], v * nf, steps[other] + 1e-6)
+    return first | other
 
 
 def classic_codes(data, native):
@@ -550,15 +558,109 @@ def classic_codes(data, native):
     return codes if np.array_equal(calibrated, np.asarray(native.analog).T) else None
 
 
-def screen_groups(groups, pairs, get_pair, get_native, dest, controls):
+@contextmanager
+def brs_reader(bridge):
+    import subprocess
+    from tempfile import TemporaryDirectory
+    from osc_tools.io.oscillogram import _read_bridge_output
+
+    with TemporaryDirectory(dir=ROOT) as tmp:
+        folder = Path(tmp) / "read"
+        with subprocess.Popen(
+            ["dotnet", str(bridge), "--bresler-stream", str(folder)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf8",
+            bufsize=1,
+        ) as proc:
+
+            def read_record(path):
+                if "\n" in str(path) or "\r" in str(path):
+                    raise ValueError("invalid path")
+                proc.stdin.write(str(path) + "\n")
+                proc.stdin.flush()
+                messages = []
+                while True:
+                    line = proc.stdout.readline()
+                    if not line:
+                        raise RuntimeError("bridge stopped")
+                    if line.strip() == "0":
+                        return _read_bridge_output(folder, path, False)
+                    if line.strip() == "1":
+                        raise ValueError(" ".join(messages))
+                    messages.append(line.strip())
+
+            try:
+                yield read_record
+            finally:
+                proc.stdin.close()
+
+
+@contextmanager
+def checkpoints(path, signature):
+    import sqlite3
+
+    db = sqlite3.connect(path)
+    try:
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS results(id TEXT PRIMARY KEY, payload TEXT NOT NULL)"
+        )
+        db.execute("CREATE TABLE IF NOT EXISTS run(signature TEXT NOT NULL)")
+        existing = db.execute("SELECT signature FROM run").fetchall()
+        if not existing:
+            db.execute("INSERT INTO run VALUES (?)", (signature,))
+        elif existing != [(signature,)]:
+            raise ValueError("different checkpoint inputs")
+        db.commit()
+        if db.execute("pragma quick_check").fetchone() != ("ok",):
+            raise ValueError("bad checkpoint")
+        yield db
+        db.commit()
+    finally:
+        db.close()
+
+
+def screen_groups(
+    groups, pairs, get_pair, get_native, dest, controls, db=None, limit=None
+):
     import numpy as np
     from osc_tools.io.analog_trace import analog_fingerprint
     from concurrent.futures import ThreadPoolExecutor
     from time import perf_counter
 
     counts = []
+    done = set()
     comparisons = []
     errors = []
+    if db is not None:
+        for vid, payload in db.execute("SELECT id,payload FROM results ORDER BY id"):
+            row, details, error = json.loads(payload)
+            if row:
+                counts.append(tuple(row))
+            comparisons.extend(details)
+            if error:
+                errors.append(tuple(error))
+            if not vid.startswith("pair-"):
+                done.add(vid)
+        print("restored", len(done), flush=True)
+    start = len(done)
+
+    def save(vid, row, details, error=None):
+        if db is None:
+            return
+        db.execute(
+            "INSERT INTO results VALUES (?,?)", (vid, json.dumps([row, details, error]))
+        )
+        done.add(vid)
+        if len(done) % 100 == 0 or limit and len(done) - start >= limit:
+            db.commit()
+            if len(done) % 500 == 0:
+                print("saved", len(done), flush=True)
+            if limit and len(done) - start >= limit:
+                raise InterruptedError("checkpoint requested")
+
     baseline = {
         (r["brs"], r["pair"])
         for r in controls
@@ -586,6 +688,9 @@ def screen_groups(groups, pairs, get_pair, get_native, dest, controls):
         for shape, versions in sorted(
             groups.items(), key=lambda item: len(pairs[item[0]])
         ):
+            versions = set(versions) - done
+            if not versions:
+                continue
             t = perf_counter()
             keys = []
             samples = []
@@ -593,12 +698,20 @@ def screen_groups(groups, pairs, get_pair, get_native, dest, controls):
             for key, sample, error in pool.map(feature, sorted(pairs[shape])):
                 if error is not None:
                     errors.append(("pair", key, error))
+                    if db is not None:
+                        db.execute(
+                            "INSERT OR IGNORE INTO results VALUES (?,?)",
+                            ("pair-" + key, json.dumps([None, [], errors[-1]])),
+                        )
                     continue
                 keys.append(key)
                 samples.append(sample[0])
                 by_code[sample[1]].add(key)
             if not samples:
-                raise ValueError("empty screen group")
+                for vid in versions:
+                    errors.append(("brs", vid, "no readable pair in group"))
+                    save(vid, None, [], errors[-1])
+                continue
             features = tuple(np.stack(v) for v in zip(*samples))
             if len(keys) > 100:
                 print(
@@ -613,6 +726,7 @@ def screen_groups(groups, pairs, get_pair, get_native, dest, controls):
                     native, registration, codes = get_native(vid)
                 except (OSError, ValueError) as e:
                     errors.append(("brs", vid, str(e)))
+                    save(vid, None, [], errors[-1])
                     continue
                 if (
                     native.analog_count,
@@ -646,6 +760,7 @@ def screen_groups(groups, pairs, get_pair, get_native, dest, controls):
                         elapsed,
                     )
                 )
+                offset = len(comparisons)
                 for w in sorted(keep | forced):
                     view = get_pair(w)
                     result = evidence(native, view, registration)
@@ -669,6 +784,16 @@ def screen_groups(groups, pairs, get_pair, get_native, dest, controls):
                             **result,
                         )
                     )
+                save(vid, counts[-1], comparisons[offset:])
+    if db is not None:
+        db.commit()
+        if set(v for vs in groups.values() for v in vs) != {r[0] for r in counts} | {
+            v for kind, v, _ in errors if kind == "brs"
+        }:
+            raise ValueError("incomplete coverage")
+    counts.sort()
+    comparisons.sort(key=lambda r: (r["brs"], r["pair"]))
+    errors = sorted(set(errors))
     hits = {
         (r["brs"], r["pair"])
         for r in comparisons
@@ -848,7 +973,7 @@ def evidence(native, view, registration=None):
     )
 
 
-def audit_dfr(root, source, dest, inventory, control=None):
+def audit_dfr(root, source, dest, inventory, control=None, full=False, limit=None):
     from osc_tools.io.oscillogram import load_oscillogram, iter_ekra_records
     from osc_tools.io.analog_trace import analog_view
     from osc_tools.io.discrete_trace import decode
@@ -910,6 +1035,20 @@ def audit_dfr(root, source, dest, inventory, control=None):
         for k, versions in cohorts.items():
             for v in sorted(versions)[:12]:
                 brs[v] = k
+    if full:
+        brs = {}
+        excluded = []
+        for r in rows("candidates.csv"):
+            if r["kind"] != "bresler":
+                continue
+            if r["error"] or not int(r["same_rate_count"]):
+                excluded.append((r["source"], r["error"] or "no same-rate candidate"))
+                continue
+            shape = int(r["analog"]), int(r["samples"]), float(r["rate"])
+            if len(pairs[shape]) != int(r["same_rate_count"]):
+                raise ValueError("candidate mismatch")
+            brs[r["source"]] = shape
+        table("outside.csv", "version reason", excluded)
     needed = set().union(*(pairs[k] for k in brs.values()))
     if not control:
         for k in ids.values():
@@ -920,7 +1059,7 @@ def audit_dfr(root, source, dest, inventory, control=None):
         vid = r["version"]
         if (
             (vid in needed or vid in brs)
-            and vid not in index.outputs
+            and (vid not in index.outputs or (full and vid in brs))
             and r["supply"] != "V1"
         ):
             local[vid] = [
@@ -935,6 +1074,9 @@ def audit_dfr(root, source, dest, inventory, control=None):
             raise ValueError("changed component")
         return data
 
+    from functools import lru_cache
+
+    @lru_cache(maxsize=16)
     def get_pair(vid):
         parts = local.get(vid)
         if vid in index.outputs:
@@ -958,13 +1100,29 @@ def audit_dfr(root, source, dest, inventory, control=None):
                 if vid in local
                 else (root / index.outputs[vid][0][0], index.outputs[vid][1][0])
             )
-            data = checked(path, h)
-            native = load_oscillogram(path)
+            try:
+                data = checked(path, h)
+            except (OSError, ValueError):
+                if vid not in index.outputs:
+                    raise
+                path = root / index.outputs[vid][0][0]
+                data = checked(path, index.outputs[vid][1][0])
+            native = reader(path)
             return native, registered_inputs(data), classic_codes(data, native)
 
         groups = defaultdict(list)
         for v, k in brs.items():
             groups[k].append(v)
+        if full:
+            signature = sha256((dest / "inputs.json").read_bytes()).hexdigest()
+            with (
+                checkpoints(dest / "progress.sqlite", signature) as db,
+                brs_reader(os.environ["OSC_FORMATS_BRIDGE"]) as reader,
+            ):
+                return screen_groups(
+                    groups, pairs, get_pair, get_native, dest, controls, db, limit
+                )
+        reader = load_oscillogram
         return screen_groups(groups, pairs, get_pair, get_native, dest, controls)
     cache = {v: get_pair(v) for v in sorted(needed)}
     print("decoded", len(cache), flush=True)
@@ -1119,7 +1277,17 @@ def main():
         type=Path,
         help="Completed control run with brs.csv; requires --audit-dfr",
     )
+    parser.add_argument("--full-brs", action="store_true")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--stop-after", type=int)
     args = parser.parse_args()
+    if (
+        args.full_brs
+        and not args.screen_brs
+        or (args.resume or args.stop_after is not None)
+        and not args.full_brs
+    ):
+        parser.error("full run needs --screen-brs and --full-brs")
     if args.screen_brs and not args.audit_dfr:
         parser.error("--screen-brs requires --audit-dfr")
     CONFIG = json.loads(read(ROOT / "config.json"))
@@ -1190,10 +1358,37 @@ def main():
             if path in previous and not path.endswith(".py") and previous[path] != h:
                 raise ValueError(path)
     OUT = args.dest
-    OUT.mkdir(parents=True, exist_ok=False)
-    (OUT / "inputs.json").write_text(json.dumps(before, indent=2), "utf8")
+    if args.full_brs:
+        before.update(
+            checksums([args.audit_dfr / "SHA256.json", args.audit_dfr / "summary.json"])
+        )
+        inputs.extend([args.audit_dfr / "SHA256.json", args.audit_dfr / "summary.json"])
+    if args.resume:
+        if (
+            (OUT / "complete.json").exists()
+            or not (OUT / "progress.sqlite").is_file()
+            or json.loads(read(OUT / "inputs.json")) != before
+        ):
+            raise ValueError("not an unfinished matching run")
+    else:
+        OUT.mkdir(parents=True, exist_ok=False)
+        (OUT / "inputs.json").write_text(json.dumps(before, indent=2), "utf8")
     if args.audit_dfr:
-        audit_dfr(args.audit_dfr, args.source, OUT, inventory, args.screen_brs)
+        try:
+            audit_dfr(
+                args.audit_dfr,
+                args.source,
+                OUT,
+                inventory,
+                args.screen_brs,
+                args.full_brs,
+                args.stop_after,
+            )
+        except InterruptedError as e:
+            if str(e) != "checkpoint requested":
+                raise
+            print(e)
+            return
     elif args.candidates:
         rows = list(candidate_rows(args.source))
         if len(rows) != len({(r[0], r[1]) for r in rows}):

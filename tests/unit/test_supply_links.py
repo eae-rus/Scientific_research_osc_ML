@@ -287,3 +287,57 @@ def test_classic_code_index_does_not_guess_frame_size():
     assert classic_codes(data + b"x", native) is None
     native.cfg.analog_channels[0].b = 0
     assert classic_codes(data, native) is None
+
+
+def test_resume_screen_keeps_complete_versions(tmp_path, monkeypatch):
+    from types import SimpleNamespace as NS
+    import numpy as np
+    from scripts import plan_links as links
+
+    meta = NS(primary=1, secondary=1, pors="P", unit="V", a=1.0, b=0.0)
+    x = np.array([[1.0], [3.0]])
+    native = NS(
+        cfg=NS(analog_channels=[meta], sample_rates=[[1000, 2]]),
+        analog=x.T,
+        total_samples=2,
+        analog_count=1,
+    )
+    row = "1,U,A,,V,1,0,0,0,0,1,1,P".split(",")
+
+    def pair(key):
+        return [row], None, None, x, x, None
+
+    seen = []
+
+    def source(key):
+        seen.append(key)
+        if key == "b":
+            raise ValueError("unreadable")
+        return native, None, x
+
+    monkeypatch.setattr(
+        links, "evidence", lambda *args: dict(primary_close=True, within_P5=True)
+    )
+    monkeypatch.setattr(links, "OUT", tmp_path)
+    shape = (1, 2, 1000)
+    args = (
+        {shape: ["c", "b", "a"]},
+        {shape: {"p"}},
+        pair,
+        source,
+        tmp_path,
+        [dict(brs="c", pair="p", primary_close="True", start_us="0")],
+    )
+    path = tmp_path / "progress.sqlite"
+    with pytest.raises(InterruptedError), links.checkpoints(path, "original") as db:
+        links.screen_groups(*args, db, 2)
+    assert seen == ["a", "b"] and not (tmp_path / "matches.csv").exists()
+    with pytest.raises(ValueError, match="different checkpoint"):
+        with links.checkpoints(path, "changed"):
+            pass
+    with links.checkpoints(path, "original") as db:
+        links.screen_groups(*args, db)
+        assert db.execute("SELECT count(*) FROM results").fetchone() == (3,)
+    assert seen == ["a", "b", "c"]
+    assert len((tmp_path / "matches.csv").read_text("utf8").splitlines()) == 3
+    assert "unreadable" in (tmp_path / "deferred.csv").read_text("utf8")
