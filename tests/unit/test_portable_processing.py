@@ -19,6 +19,7 @@ from osc_tools.data_management.processing import grouping_by_sampling_rate_and_n
 from osc_tools.features.position_norm import Nominal, NominalIndex, split_events
 from osc_tools.io.comtrade_parser import ComtradeParser
 from osc_tools.io.position_csv import export_csv
+from osc_tools.verify_csv import verify_csv
 from scripts.build_search import build
 
 
@@ -133,6 +134,7 @@ def test_versions_to_disk(tmp_path):
     ] * 2
     reasons = {(r["version"], "A", 2): "outside profile" for r in records}
     ledger = export_csv(records, tmp_path / "narrow", exclusions=reasons)
+    assert verify_csv(records, tmp_path / "narrow", exclusions=reasons)["excluded"] == 2
     assert [r["number"] for r in ledger if r["included"]] == ["7", "9"] * 2
     assert [r["ps"] for r in ledger if r["included"]] == ["P", "S"] * 2
     assert [r["exclusion"] for r in ledger if not r["included"]] == [
@@ -425,6 +427,7 @@ def test_projection_through_csv(tmp_path):
     assert ledger[1]["exclusion"] == "absent from projection"
     frame = pl.read_csv(tmp_path / "projected/samples.csv")
     assert frame.columns == ["version", "Time", "IA", "IA_2"]
+    assert verify_csv([item], tmp_path / "projected")["excluded"] == 1
     assert frame["IA_2"].to_list() == [40, 41]
     source.write_bytes(source.read_bytes().replace(b"demo", b"changed"))
     with pytest.raises(ValueError, match="original CFG changed"):

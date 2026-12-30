@@ -98,3 +98,23 @@ def test_comtrade_pair_case_and_values(tmp_path):
     np.testing.assert_allclose(record.analog[0], [5, -3, 1])
     np.testing.assert_allclose(record.time, [0, .001, .002])
     np.testing.assert_array_equal(record.status[0], [0, 1, 1])
+
+
+def test_legacy_reader_accepts_either_component(tmp_path):
+    from osc_tools.data_management.comtrade_processing import ReadComtrade
+
+    cfg = tmp_path / "record.CFG"
+    dat = tmp_path / "record.DaT"
+    cfg.write_bytes(b"demo,x,1999\n1,1A,0D\n1,IA,A,,A,2,1,0,-100,100,1,1,P\n"
+                    b"50\n1\n1000,2\n01/01/2000,00:00:00.000000\n01/01/2000,00:00:00.001000\nASCII\n1\n")
+    dat.write_bytes(b"1,0,20\n2,1000,40\n")
+    reader = ReadComtrade()
+    for path in (cfg, dat, str(cfg)):
+        record,frame = reader.read_comtrade(path)
+        assert record.total_samples == 2
+        assert frame["IA"].to_list() == [41,81]
+    other = tmp_path / "different.dat"
+    other.write_bytes(dat.read_bytes())
+    with pytest.raises(ValueError,match="indexed CFG"):
+        load_oscillogram(cfg,dat_path=other)
+    assert reader.read_comtrade(cfg,dat_path=other)==(None,None)

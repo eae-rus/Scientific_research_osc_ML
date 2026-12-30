@@ -218,7 +218,7 @@ def _read_bridge_output(folder: Path, source: Path, recovery: bool) -> NativeOsc
 
 def load_oscillogram(path: str | Path, *, wconfig: str | Path | None = None,
                      recover_incomplete: bool = False, bridge: str | Path | None = None,
-                     timeout: float = 120):
+                     timeout: float = 120, dat_path: str | Path | None = None):
     """Возвращает Comtrade или NativeOscillogram; при ошибке выбрасывает исключение.
 
     Путь к адаптеру по умолчанию: build/osc_formats/OscFormats.dll.
@@ -230,6 +230,8 @@ def load_oscillogram(path: str | Path, *, wconfig: str | Path | None = None,
     source = _resolve_input(path)
     requested = source
     kind = detect_format(source)
+    if dat_path is not None and source.suffix.lower() != ".cfg":
+        raise ValueError("dat_path requires a CFG input")
     if recover_incomplete and kind not in ('neva', 'res3'):
         raise ValueError('recover_incomplete is supported only for NEVA and RES-3')
     if kind == 'comtrade':
@@ -238,7 +240,13 @@ def load_oscillogram(path: str | Path, *, wconfig: str | Path | None = None,
         if source.suffix.lower() == '.cff':
             rec.load(str(source))
         else:
-            cfg, dat = _companions(source, source.stem + '.cfg', source.stem + '.dat')
+            if dat_path is None:
+                cfg, dat = _companions(source, source.stem + '.cfg', source.stem + '.dat')
+            else:
+                cfg, dat = source, _resolve_input(dat_path)
+                if (cfg.parent != dat.parent or dat.suffix.lower() != ".dat"
+                        or cfg.stem.casefold() != dat.stem.casefold()):
+                    raise ValueError("DAT does not belong to the indexed CFG")
             rec.load(str(cfg), str(dat))
         return rec
     if kind == 'parma' and source.suffix.lower() != '.do':

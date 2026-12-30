@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=70.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "osc-tools-preprocessing"
+version = "0.2.0"
+description = "Standalone COMTRADE metadata, naming, verified private copies and positional CSV"
+readme = "README.md"
+requires-python = ">=3.12"
+
+[project.optional-dependencies]
+signals = ["numpy==2.1.3", "polars==1.36.1"]
+
+[project.scripts]
+osc-prepare = "osc_tools.prepare:main"
+osc-verify-csv = "osc_tools.verify_csv:main"
+
+[tool.setuptools.packages.find]
+include = ["osc_tools", "osc_tools.*"]
+namespaces = false

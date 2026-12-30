@@ -11,7 +11,8 @@ import pytest
 
 from osc_tools.data_management.pipeline import run_002
 from osc_tools.io.position_csv import export_csv
-from scripts.build_search import build
+from osc_tools.verify_csv import verify_batch
+from scripts.build_search import build, build_wheel
 
 
 @pytest.fixture
@@ -77,6 +78,12 @@ def test_cli_and_notebook_function_match(package):
         len((batch / "wide/positions.jsonl").read_text(encoding="utf8").splitlines())
         == 2
     )
+    report = subprocess.check_output(
+        [sys.executable, "-B", "-E", "-m", "osc_tools.verify_csv", "batch"],
+        cwd=package,
+        timeout=45,
+    )
+    assert json.loads(report) == verify_batch(batch)
     cli(package, *args, "--output", "batch", expected=2)
     cli(package, *args, "--wide", expected=2)
 
@@ -106,3 +113,120 @@ def test_false_source_coordinates_rejected(package):
     with pytest.raises(ValueError, match="channel map"):
         export_csv([record], package / "wrong")
     assert not (package / "wrong").exists()
+
+
+def test_moved_batch_checks_every_occurrence(package, tmp_path):
+    import shutil
+
+    for name in ("b", "c"):
+        sibling = package / "sample" / name
+        sibling.mkdir()
+        for suffix in ("cfg", "dat"):
+            shutil.copyfile(
+                package / f"sample/demo.{suffix}", sibling / f"demo.{suffix}"
+            )
+        (sibling / "demo.hdr").write_bytes(b"another version")
+    run_002(package / "sample", ({}, {}), destination=package / "batch", wide=True)
+    moved = tmp_path / "moved"
+    (package / "batch").rename(moved)
+    assert verify_batch(moved) == {
+        "versions": 2,
+        "samples": 4,
+        "values": 8,
+        "positions": 4,
+        "excluded": 0,
+        "occurrences": {"copied": 3},
+    }
+    inventory = moved / "inventory.json"
+    data = json.loads(inventory.read_text(encoding="utf8"))
+    data["decisions"][0]["pair"] = 9
+    inventory.write_text(json.dumps(data), encoding="utf8")
+    with pytest.raises(ValueError, match="occurrence"):
+        verify_batch(moved)
+
+
+@pytest.mark.parametrize(
+    "defect",
+    ["missing", "extra", "version", "time", "digital", "analog", "ledger", "header"],
+)
+def test_verify_corrupt_output(package, defect):
+    folder = package / "batch"
+    run_002(package / "sample", ({}, {}), destination=folder, wide=True)
+    path = folder / "wide/samples.csv"
+    with path.open(encoding="utf8", newline="") as f:
+        rows = list(csv.reader(f))
+    if defect == "ledger":
+        path = folder / "wide/positions.jsonl"
+        path.write_text(
+            path.read_text(encoding="utf8").replace(
+                '"source_position": 1', '"source_position": 2', 1
+            ),
+            encoding="utf8",
+        )
+    else:
+        if defect == "missing":
+            rows.pop()
+        elif defect == "extra":
+            rows.append(rows[-1])
+        elif defect == "header":
+            rows[0][-1] = rows[0][-2]
+        else:
+            rows[-1][["version", "time", "analog", "digital"].index(defect)] = "12"
+        with path.open("w", newline="", encoding="utf8") as f:
+            csv.writer(f).writerows(rows)
+    before = path.read_bytes()
+    with pytest.raises(
+        ValueError, match="extra CSV rows" if defect == "extra" else "mismatch"
+    ):
+        verify_batch(folder)
+    assert path.read_bytes() == before
+
+
+def test_light_wheel_in_external_project(tmp_path):
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        version("pip")
+        major, minor, *_ = version("setuptools").split(".")
+    except PackageNotFoundError:
+        pytest.skip("offline build requires pip and setuptools")
+    if (int(major), int(minor)) < (70, 1):
+        pytest.skip("offline wheel build requires setuptools >= 70.1")
+    wheel = build_wheel(tmp_path / "dist")
+    target = tmp_path / "external"
+    subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-m",
+            "pip",
+            "install",
+            "--no-index",
+            "--disable-pip-version-check",
+            "--no-deps",
+            "--no-compile",
+            "--target",
+            str(target),
+            str(wheel),
+        ],
+        check=True,
+        cwd=tmp_path,
+        timeout=60,
+    )
+    subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-E",
+            "-S",
+            "-c",
+            (
+                "from osc_tools.data_management.name_stage import plan_cfg; "
+                "import osc_tools.data_management as data; "
+                "assert callable(plan_cfg) and data.__all__ == []"
+            ),
+        ],
+        check=True,
+        cwd=target,
+        timeout=30,
+    )

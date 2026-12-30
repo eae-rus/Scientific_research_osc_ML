@@ -125,13 +125,11 @@ def _projected_rows(item, original):
     return rows
 
 
-def export_csv(records, destination, *, exclusions=None):
-    """Write samples plus an inclusion ledger. Exclusions map physical keys to reasons."""
-    destination = Path(destination)
-    records = list(records)
+def _layout(records, exclusions):
+    """Plan the ordered union of columns and the complete ledger before opening DAT."""
     exclusions = dict(exclusions or {})
-    if not records or destination.exists() or destination.is_symlink():
-        raise ValueError("expected records and a new destination")
+    if not records:
+        raise ValueError("expected records")
     if any(
         not isinstance(reason, str) or not reason.strip()
         for reason in exclusions.values()
@@ -166,6 +164,8 @@ def export_csv(records, destination, *, exclusions=None):
             if source not in columns:
                 raise ValueError("invalid channel map coordinate")
             column = columns[source]
+            if "column" in row and row["column"] != column:
+                raise ValueError("column differs from channel map")
             reason = (
                 "absent from projection"
                 if projection and row["position"] is None
@@ -185,6 +185,34 @@ def export_csv(records, destination, *, exclusions=None):
                 header[column] = None
     if exclusions:
         raise ValueError("unknown exclusion")
+    return list(header), ledger, selected, originals
+
+
+def _read_record(item, originals):
+    path = Path(item["output"])
+    cfg, dat = path.read_bytes(), path.with_suffix(".dat").read_bytes()
+    if (sha256(cfg).hexdigest(), sha256(dat).hexdigest()) != (
+        item["cfg_hash"],
+        item["dat_hash"],
+    ):
+        raise ValueError("named pair changed")
+    return read_signals(
+        cfg,
+        dat,
+        item["encoding"],
+        rows=item["rows"],
+        projection=item.get("projection"),
+        original=originals.get(item["version"]),
+    )
+
+
+def export_csv(records, destination, *, exclusions=None):
+    """Write samples plus an inclusion ledger. Exclusions map physical keys to reasons."""
+    destination = Path(destination)
+    records = list(records)
+    if destination.exists() or destination.is_symlink():
+        raise ValueError("expected a new destination")
+    header, ledger, selected, originals = _layout(records, exclusions)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination.parent) as tmp:
         folder = Path(tmp) / "csv"
@@ -192,23 +220,9 @@ def export_csv(records, destination, *, exclusions=None):
         with (folder / "samples.csv").open("x", newline="", encoding="utf8") as out:
             writer = csv.writer(out)
             writer.writerow(header)
-            signal_names = list(header)[2:]
+            signal_names = header[2:]
             for item in records:
-                path = Path(item["output"])
-                cfg, dat = path.read_bytes(), path.with_suffix(".dat").read_bytes()
-                if (sha256(cfg).hexdigest(), sha256(dat).hexdigest()) != (
-                    item["cfg_hash"],
-                    item["dat_hash"],
-                ):
-                    raise ValueError("named pair changed")
-                rec = read_signals(
-                    cfg,
-                    dat,
-                    item["encoding"],
-                    rows=item["rows"],
-                    projection=item.get("projection"),
-                    original=originals.get(item["version"]),
-                )
+                rec = _read_record(item, originals)
                 version = item["version"]
                 arrays = {}
                 for name, (kind, pos) in selected[version].items():

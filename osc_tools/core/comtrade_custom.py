@@ -1340,8 +1340,10 @@ class AsciiDatReader(DatReader):
         for line in lines:
             line_number = line_number + 1
             if line_number > self._total_samples:
-                break
+                raise ValueError("ASCII DAT has more samples than CFG")
             values = line.strip().split(self.ASCII_SEPARATOR)
+            if len(values) != 2 + analog_count + status_count:
+                raise ValueError(f"ASCII DAT row {line_number}: invalid channel count")
 
             n = int(values[0])
             # Чтение времени
@@ -1349,7 +1351,9 @@ class AsciiDatReader(DatReader):
             ts = self._get_time(n, ts_val, time_base, time_mult)
 
             avalues = [float(x)*a[i] + b[i] for i, x in enumerate(values[2:analog_count+2])]
-            svalues = [int(x) for x in values[len(values)-status_count:]]
+            svalues = [int(x) for x in values[2+analog_count:]]
+            if any(bit not in (0, 1) for bit in svalues):
+                raise ValueError(f"ASCII DAT row {line_number}: invalid digital value")
 
             # сохранить
             self.time[line_number-1] = ts
@@ -1357,6 +1361,8 @@ class AsciiDatReader(DatReader):
                 self.analog[i][line_number - 1] = avalues[i]
             for i in range(status_count):
                 self.status[i][line_number - 1] = svalues[i]
+        if line_number != self._total_samples:
+            raise ValueError(f"ASCII DAT has {line_number} samples, expected {self._total_samples}")
 
     def write(self, dat_filepath, time, analog, status):
         """Записывает данные в формате ASCII DAT."""
@@ -1447,9 +1453,9 @@ class BinaryDatReader(DatReader):
             # Чтение всего содержимого буфера
             contents = contents.read()
 
+        if len(contents) != self.total_samples * bytes_per_row:
+            raise ValueError(f"Binary DAT has {len(contents)} bytes, expected {self.total_samples * bytes_per_row}")
         for irow, values in enumerate(row_reader.iter_unpack(contents)):
-            if irow >= self.total_samples:
-                break
             # Номер выборки
             n = values[0]
             # Временная метка
@@ -1477,8 +1483,6 @@ class BinaryDatReader(DatReader):
 
                     self.status[ichannel][irow] = extract
 
-            # Получение следующей строки
-            irow += 1
 
     def write(self, dat_filepath, time, analog, status):
         """Записывает данные в двоичном формате (16-бит)."""

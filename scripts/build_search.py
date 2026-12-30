@@ -4,6 +4,9 @@ import hashlib
 import json
 from pathlib import Path
 import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
 import zipfile
 
 FILES = ("osc_tools/__init__.py", "osc_tools/io/__init__.py", "osc_tools/io/collection.py",
@@ -20,7 +23,7 @@ CFG_FILES = ("osc_tools/__init__.py", "osc_tools/io/__init__.py", "osc_tools/io/
     f"osc_tools/data_management/{module}.py"
     for module in ("__init__", "channel_phases", "analog_plan", "reviewed_names", "voltage_review", "cfg_names", "name_stage")
 )
-CSV_FILES = COMTRADE_FILES + ("osc_tools/io/position_csv.py",)
+CSV_FILES = COMTRADE_FILES + ("osc_tools/io/position_csv.py", "osc_tools/verify_csv.py")
 PIPELINE_FILES = tuple(dict.fromkeys((*CFG_FILES, *CSV_FILES))) + (
     "osc_tools/io/frequencies.py", "osc_tools/data_management/pipeline.py",
     "osc_tools/features/__init__.py", "osc_tools/features/position_norm.py",
@@ -52,8 +55,12 @@ def build(destination, profile="search"):
             'print(parse_cfg(raw).revision)\n'
             'result, rows = plan_names(raw, {}, {"Trip":"TRIP"}, profile="dictionary")\nprint(rows[0])\nprint(result.decode())\n',
             encoding="utf8")
-        return _package(destination, "cfg-2", [], [])
+        return _package(destination, "cfg-3", [], [])
     if profile in ("comtrade", "csv", "pipeline"):
+        import tomllib
+
+        metadata = repo / "scripts/portable/pyproject.toml"
+        required = tomllib.loads(metadata.read_text(encoding="utf8"))["project"]["optional-dependencies"]["signals"]
         if profile == "comtrade":
             shutil.copyfile(repo / "docs/preprocessing/COMTRADE.md", destination / "README.md")
         demo = destination / "sample"
@@ -69,10 +76,11 @@ def build(destination, profile="search"):
                 'record = pair_record(base / "sample/demo.cfg", "demo-version")\n'
                 'export_csv([record], base / "wide")\n', encoding="utf8")
         if profile == "pipeline":
+            shutil.copyfile(metadata, destination / "pyproject.toml")
             (destination / "digital.csv").write_text(
                 "Key,universal_code\nTrip,TRIP\n", encoding="utf8")
-        versions = {"csv":"csv-2", "pipeline":"pipeline-1", "comtrade":"comtrade-5"}
-        return _package(destination, versions[profile], ["numpy==2.1.3", "polars==1.36.1"], [])
+        versions = {"csv":"csv-3", "pipeline":"pipeline-2", "comtrade":"comtrade-6"}
+        return _package(destination, versions[profile], required, [])
     guide = repo / "notebooks/001_run_search_oscillograms_guide.ipynb"
     book = json.loads(guide.read_text(encoding="utf8"))
     book["cells"] = [cell for cell in book["cells"] if "search-profile" in cell["metadata"].get("tags", [])]
@@ -103,7 +111,7 @@ def build(destination, profile="search"):
 def _package(destination, profile, required, optional):
     files = {p.relative_to(destination).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
              for p in sorted(destination.rglob("*")) if p.is_file()}
-    manifest = dict(profile=profile, python="3.12" if profile in ("cfg-2", "csv-2", "pipeline-1") else "3.13", required=required, optional=optional,
+    manifest = dict(profile=profile, python="3.12" if profile in ("cfg-3", "csv-3", "pipeline-2") else "3.13", required=required, optional=optional,
                     files=files)
     (destination / "package.json").write_text(json.dumps(manifest, indent=2), encoding="utf8")
     archive = destination.with_suffix(".zip")
@@ -113,9 +121,36 @@ def _package(destination, profile, required, optional):
     return archive
 
 
+def build_wheel(destination):
+    """Build offline from a fresh pipeline export, never from the project root."""
+    destination = Path(destination)
+    destination.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        package = root / "pipeline"
+        build(package, "pipeline")
+        subprocess.run(
+            [sys.executable, "-B", "-m", "pip", "wheel", "--no-index",
+             "--disable-pip-version-check", "--no-cache-dir", "--no-build-isolation",
+             "--no-deps", "--wheel-dir", str(root), "."],
+            cwd=package, check=True,
+        )
+        wheel, = root.glob("*.whl")
+        with zipfile.ZipFile(wheel) as archive:
+            included = {name for name in archive.namelist() if ".dist-info/" not in name}
+            if included != set(PIPELINE_FILES):
+                raise ValueError("wheel contents differ from pipeline allowlist")
+        target = destination / wheel.name
+        with target.open("xb") as stream:
+            stream.write(wheel.read_bytes())
+        return target
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
-    parser.add_argument("--profile", choices=tuple(PROFILES), default="search")
+    options = parser.add_mutually_exclusive_group()
+    options.add_argument("--profile", choices=tuple(PROFILES), default="search")
+    options.add_argument("--wheel", action="store_true", help="build the standalone pipeline wheel")
     args = parser.parse_args()
-    print(build(args.destination, args.profile))
+    print(build_wheel(args.destination) if args.wheel else build(args.destination, args.profile))

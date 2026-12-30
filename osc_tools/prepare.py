@@ -34,10 +34,10 @@ def main(argv=None):
     if args.response and not (args.analog and args.digital):
         parser.error("--response requires --analog and --digital")
 
-    from .data_management.name_stage import dictionary, profile
-    from .data_management.pipeline import run_002
-
     try:
+        from .data_management.name_stage import dictionary, profile
+        from .data_management.pipeline import run_002
+
         if args.response:
             codes = profile(args.analog, args.digital, args.response, args.decisions)
             rule = "08c.2" if args.decisions else "08c.1"
@@ -55,6 +55,10 @@ def main(argv=None):
             allow_cp1251=args.allow_cp1251,
             supply=args.supply,
         )
+    except ModuleNotFoundError as exc:
+        if exc.name not in {"numpy", "polars"}:
+            raise
+        parser.error("install osc-tools-preprocessing[signals] for DAT processing")
     except (OSError, ValueError, KeyError) as exc:
         parser.error(str(exc))
     print(json.dumps(batch, ensure_ascii=True))

@@ -25,6 +25,37 @@ def _pdr_signal(frame):
     return None
 
 
+def _windows(group, hits, before, after, *, number_empty):
+    """Merge touching inclusive windows before slicing. Never overwrite input columns."""
+    if before < 0 or after < 0:
+        raise ValueError("negative window size")
+    size = group.height
+    if not len(hits):
+        if size > before + after:
+            start = max(0, size // 2 - before)
+            group = group.slice(start, size // 2 + after + 1 - start)
+        if not number_empty:
+            return group
+        return group.with_columns((pl.col("file_name") + " _event N0").alias("file_name"))
+
+    # Polars indices may be unsigned. Subtract only after converting to signed positions.
+    hits = hits.astype(np.int64, copy=False)
+    gaps = np.flatnonzero(np.diff(hits) > before + after + 1) + 1
+    starts = np.maximum(0, hits[np.r_[0, gaps]] - before)
+    stops = np.minimum(size, hits[np.r_[gaps-1, -1]] + after + 1)
+    if not len(gaps):
+        result = group.slice(int(starts[0]), int(stops[0] - starts[0]))
+        return result.with_columns((pl.col("file_name") + " _event N0").alias("file_name"))
+
+    # Each start and stop is distinct because touching windows are already merged.
+    changes = np.zeros(size+1, dtype=np.int8)
+    changes[starts] = 1
+    changes[stops] = -1
+    result = group.filter(pl.Series(np.cumsum(changes[:-1], dtype=np.int8) != 0))
+    numbers = pl.Series(np.repeat(np.arange(len(starts)), stops-starts))
+    return result.with_columns((pl.col("file_name") + " _event N" + numbers.cast(pl.String)).alias("file_name"))
+
+
 def _legacy_names(filename):
     # Preserve caller-supplied local tables. Outside the project use bundled defaults.
     local = Path(filename)
@@ -55,6 +86,7 @@ class ComtradeParser():
         self.csv_path = csv_path
         self.readComtrade = ReadComtrade()
         self.unread_files = set()
+        self.exclusions = []
         self.uses_buses = uses_buses
         # пока все сохранено, подумайте, как их удобнее задавать
         # TODO: по используемым переменным - добавить усечение сигналов из массивов.
@@ -67,199 +99,125 @@ class ComtradeParser():
         self.number_periods = 10 # TODO: Количество выборок устанавливается сейчас. Подумайте о задаче с привязкой ко времени или чем-то подобном.
         self.ml_all, self.ml_opr_swch, self.ml_abnorm_evnt, self.ml_emerg_evnt  = self.get_short_names_ml_signals()
 
-    def _cfg_files(self):
-        return sorted(name for name in os.listdir(self.raw_path) if name.lower().endswith(".cfg"))
+    def _exclude(self, name, reason):
+        self.exclusions.append({"name": name, "reason": reason})
 
-    def create_csv(self, csv_name='dataset.csv', is_cut_out_area = False, is_simple_csv = False):
-        """
-        Эта функция DataFrame и сохраняет csv-файл из необработанных данных comtrade.
+    def _iter_records(self, *, selected=None, norm=None, verbose=False):
+        """One flat directory index for the three legacy selection profiles."""
+        self.unread_files.clear()
+        self.exclusions.clear()
+        files = {}
+        configs = []
+        for path in Path(self.raw_path).iterdir():
+            if path.suffix.lower() not in (".cfg", ".dat") or not path.is_file():
+                continue
+            files.setdefault(path.name.casefold(), []).append(path)
+            if path.suffix.lower() == ".cfg":
+                configs.append(path)
+        for cfg in tqdm(sorted(configs, key=lambda p: p.name), desc="Преобразование COMTRADE в CSV"):
+            if selected is not None and cfg.stem not in selected:
+                self._exclude(cfg.name, "outside selection")
+                continue
+            dat = files.get(cfg.with_suffix(".dat").name.casefold(), ())
+            if len(files[cfg.name.casefold()]) != 1 or len(dat) != 1:
+                self.unread_files.add(cfg.name)
+                self._exclude(cfg.name, "ambiguous or missing component")
+                continue
+            record, frame = self.readComtrade.read_comtrade(cfg, dat_path=dat[0])
+            if record is None or frame is None or frame.is_empty():
+                self.unread_files.add(cfg.name)
+                self._exclude(cfg.name, "unreadable or empty pair")
+                continue
+            if norm is not None:
+                frame = norm.normalize_bus_signals(frame, cfg.stem, yes_prase="YES", is_print_error=verbose)
+                if frame is None:
+                    self._exclude(cfg.name, "normalization unavailable")
+                    continue
+            yield cfg, record, frame
 
-        Args:
-            csv_name (str): Имя файла csv.
-        """
-        dataset_dfs = []
-        raw_files = self._cfg_files()
-        with tqdm(total=len(raw_files), desc="Преобразование Comtrade в CSV") as pbar:
-            for file in raw_files:
-                # TODO: нерационально использовать две переменные, а необходимые глобальные данные.
-                # необходимо будет подумать об оптимизации этого вопроса.
-                raw_date, raw_df = self.readComtrade.read_comtrade(os.path.join(self.raw_path, file))
-                
-                # TODO: Добавить нормировку значений по аналогии с PDR и SPEF
-                # Но с параметром выбора (чтобы можно было её и не осуществлять)
-                
-                # TODO: Добавить проверки вторичных/первичных данных при чтении и обработке набора данных.
-                self.check_columns(raw_df)
-                if not raw_df.is_empty():
-                    # raw_df = raw_df.reset_index() # Not needed in Polars
-                    buses_df = self.split_buses(raw_df, file, raw_date)
+    def _window(self, record):
+        return int(record.cfg.sample_rates[0][0] / record.cfg.frequency) * self.number_periods
 
-                    frequency = raw_date.cfg.frequency
-                    samples_rate = raw_date.cfg.sample_rates[0][0]
-                    number_samples = int(samples_rate / frequency) # TODO: Это не всегда будет целое число, но это редкость.
-                    samples_before, samples_after = number_samples * self.number_periods, number_samples * self.number_periods
-                    if is_cut_out_area:
-                        buses_df = self.cut_out_area(buses_df, samples_before, samples_after)
-                        dataset_dfs.append(buses_df)
-                    else:
-                        dataset_dfs.append(buses_df)
-                    pbar.update(1)
-        
-        if dataset_dfs:
-            dataset_df = pl.concat(dataset_dfs, how="diagonal")
-        else:
-            dataset_df = pl.DataFrame()
-        
-        # TODO: Подумайте об организации самой обработки по-другому, а не о добавлении функции.
-        dataset_df = self.structure_columns(dataset_df)
-        if is_simple_csv:
-            # Мы не перезаписываем исходные данные, а только создаем еще один csv-файл
-            self.get_simple_dataset(dataset_df.clone())
-        
-        dataset_df.write_csv(os.path.join(self.csv_path, csv_name))
-        return dataset_df
-    
-    # TODO: подумать об универсанолизации данной функции с create_csv (основные замечания указаны там)
-    def create_csv_for_PDR(self, csv_name='dataset.csv', signal_check_results_path='signal_check_results.csv', norm_coef_file_path='norm_coef.csv',
-                           is_check_PDR = True, is_cut_out_area = False, yes_prase = "YES", is_print_error = False):
-        """
-        Эта функция DataFrame и сохраняет csv-файл из необработанных данных comtrade.
+    def _write_frames(self, frames, csv_name, *, structure=False, simple=False):
+        result = pl.concat(frames, how="diagonal") if frames else pl.DataFrame()
+        if structure:
+            result = self.structure_columns(result)
+        if simple:
+            self.get_simple_dataset(result.clone())
+        result.write_csv(os.path.join(self.csv_path, csv_name))
+        return result
 
-        Args:
-            csv_name (str): Имя файла csv.
-        """
-        signal_check_df = pl.DataFrame()
-        if (is_check_PDR and (not os.path.exists(signal_check_results_path))):
-            raise FileNotFoundError("Путь для результатов проверки сигнала не существует")
-            # TODO: Пока что это локальный файл, но надо подумать о том, чтобы он был глобальный, но пока может мешать.
+    def create_csv(self, csv_name="dataset.csv", is_cut_out_area=False, is_simple_csv=False):
+        """Preserve the historical ML column selection. Use position_csv for all channels."""
+        frames = []
+        for cfg, record, raw in self._iter_records():
+            frame = self.split_buses(raw, cfg.name, record)
+            if frame.is_empty():
+                self._exclude(cfg.name, "no matching bus")
+                continue
+            if is_cut_out_area:
+                window = self._window(record)
+                frame = self.cut_out_area(frame, window, window)
+            frames.append(frame)
+        return self._write_frames(frames, csv_name, structure=True, simple=is_simple_csv)
+
+    def _pdr_groups(self, frame):
+        for group in frame.partition_by("file_name", maintain_order=True):
+            signal = _pdr_signal(group)
+            if signal is None:
+                self._exclude(group["file_name"][0], "incomplete PDR")
+                continue
+            yield group.with_columns(signal.alias("rPDR PS"))
+
+    def create_csv_for_PDR(self, csv_name="dataset.csv", signal_check_results_path="signal_check_results.csv",
+                           norm_coef_file_path="norm_coef.csv", is_check_PDR=True,
+                           is_cut_out_area=False, yes_prase="YES", is_print_error=False):
+        """Apply the historical PDR selection before optional event cuts."""
+        selected = None
         if is_check_PDR:
-            signal_check_df = pl.read_csv(signal_check_results_path) # Загрузка файла проверки сигналов
-        
-        dataset_dfs = []
-        raw_files = self._cfg_files()
-        number_ocs_found = 0
-        normOsc = NormOsc(norm_coef_file_path = norm_coef_file_path)
-        with tqdm(total=len(raw_files), desc="Преобразование Comtrade в CSV") as pbar:
-            for file in raw_files:
-                filename_without_ext = file[:-4] # Имя файла без расширения
-                # FIXME: На будущее - возможно этот файл и лишний, ибо проверки заложил в "_process_signals_for_PDR"
-                if is_check_PDR:
-                    check_result_row = signal_check_df.filter(pl.col('filename') == filename_without_ext)
-                    if check_result_row.is_empty() or not (str(check_result_row['contains_required_signals'][0]).upper()  == yes_prase):
-                        pbar.update(1) # Пропускаем файл, если его нет в signal_check_results_csv или contains_required_signals False
-                        continue
-                
-                raw_date, raw_df = self.readComtrade.read_comtrade(os.path.join(self.raw_path, file))
-                raw_df = normOsc.normalize_bus_signals(raw_df, filename_without_ext, yes_prase="YES", is_print_error=False)
-                if raw_df is None:
-                    pbar.update(1)
-                    if is_print_error:
-                        print(f"Предупреждение: В {filename_without_ext} нормализацию провести нельзя, значения не используем.")
+            checks = pl.read_csv(signal_check_results_path, schema_overrides={"filename": pl.String})
+            # Preserve the first-row rule of the old per-file filter.
+            checks = checks.unique(subset="filename", keep="first")
+            selected = {name for name, flag in checks.select("filename", "contains_required_signals").iter_rows()
+                        if str(flag).upper() == yes_prase}
+        frames = []
+        norm = NormOsc(norm_coef_file_path=norm_coef_file_path)
+        for cfg, record, raw in self._iter_records(selected=selected, norm=norm, verbose=is_print_error):
+            frame = self.split_buses_for_PDR(raw, cfg.name, record)
+            if frame is None or frame.is_empty():
+                self._exclude(cfg.name, "no matching bus")
+                continue
+            if is_check_PDR and is_cut_out_area:
+                window = self._window(record)
+                frame = self.cut_out_area_for_PDR(frame, window, window)
+            elif is_check_PDR:
+                groups = list(self._pdr_groups(frame))
+                if not groups:
                     continue
-                    
-                if not raw_df.is_empty():
-                    buses_df = self.split_buses_for_PDR(raw_df, file, raw_date)
-                    
-                    if buses_df is None:
-                        if is_print_error:
-                            print(f"Предупреждение: В {filename_without_ext} ошибка обработки осциллограммы.")
-                        pbar.update(1)
-                        continue
-                    
-                    frequency = raw_date.cfg.frequency
-                    samples_rate = raw_date.cfg.sample_rates[0][0]
-                    number_samples = int(samples_rate / frequency) # TODO: Это не всегда будет целое число, но это редкость.
-                    samples_before, samples_after = number_samples * self.number_periods, number_samples * self.number_periods
-                    if is_check_PDR:
-                        if is_cut_out_area:
-                            buses_df = self.cut_out_area_for_PDR(buses_df, samples_before, samples_after)
-                        else:
-                            groups = [group.with_columns(signal.alias("rPDR PS"))
-                                      for group in buses_df.partition_by("file_name", maintain_order=True)
-                                      if (signal := _pdr_signal(group)) is not None]
-                            buses_df = pl.concat(groups) if groups else pl.DataFrame()
-                    if not buses_df.is_empty():
-                        dataset_dfs.append(buses_df)
-                    number_ocs_found += 1
-                    pbar.update(1)
-        
-        print(f"Количество найденных образцов = {number_ocs_found}")
-        if dataset_dfs:
-            dataset_df = pl.concat(dataset_dfs, how="diagonal")
-        else:
-            dataset_df = pl.DataFrame()
-        dataset_df.write_csv(os.path.join(self.csv_path, csv_name))
-        return dataset_df
-    
-    # TODO: подумать об универсанолизации данной функции с create_csv (основные замечания указаны там)
-    def create_csv_for_SPEF(self, csv_name='dataset_spef.csv', signal_check_results_path='find_oscillograms_with_spef.csv', norm_coef_file_path='norm_coef.csv', is_cut_out_area = False, is_print_error = False):
-        """
-        Эта функция находит осциллограммы SPEF, опционально вырезает область и сохраняет данные в CSV.
+                frame = pl.concat(groups)
+            if not frame.is_empty():
+                frames.append(frame)
+        return self._write_frames(frames, csv_name)
 
-        Args:
-            csv_name (str): Имя CSV-файла для сохранения данных.
-            signal_check_results_path (str): Путь для сохранения CSV-файла с именами файлов SPEF.
-            norm_coef_file_path (str): Путь к CSV-файлу с коэффициентами нормализации.
-            is_cut_out_area (bool): Вырезать ли область вокруг события SPEF.
-        """
-        spef_files_df = pl.read_csv(signal_check_results_path)
-        spef_filenames_dict = {}
-        for row in spef_files_df.iter_rows(named=True):
-            filename = row['filename']
-            file_name_bus = row['file_name_bus']
-            if filename not in spef_filenames_dict:
-                spef_filenames_dict[filename] = set()
-            spef_filenames_dict[filename].add(file_name_bus)
+    def create_csv_for_SPEF(self, csv_name="dataset_spef.csv", signal_check_results_path="find_oscillograms_with_spef.csv",
+                            norm_coef_file_path="norm_coef.csv", is_cut_out_area=False, is_print_error=False):
+        """Select listed SPEF buses. The historical profile does not cut windows."""
+        checks = pl.read_csv(signal_check_results_path, schema_overrides={"filename": pl.String})
+        selected = {}
+        for name, bus in checks.select("filename", "file_name_bus").iter_rows():
+            selected.setdefault(name, set()).add(bus)
+        frames = []
+        norm = NormOsc(norm_coef_file_path=norm_coef_file_path)
+        for cfg, record, raw in self._iter_records(selected=selected, norm=norm, verbose=is_print_error):
+            frame = self.split_buses(raw, cfg.name, record)
+            if not frame.is_empty():
+                frame = frame.filter(pl.col("file_name").is_in(sorted(selected[cfg.stem])))
+            if frame.is_empty():
+                self._exclude(cfg.name, "no matching SPEF bus")
+                continue
+            frames.append(self._process_signals_for_SPEF(frame))
+        return self._write_frames(frames, csv_name)
 
-        dataset_dfs = []
-        raw_files = self._cfg_files()
-        number_spef_found = 0
-        normOsc = NormOsc(norm_coef_file_path = norm_coef_file_path)
-
-        with tqdm(total=len(raw_files), desc="Преобразование Comtrade в CSV для SPEF") as pbar:
-            for file in raw_files:
-                filename_without_ext = file[:-4]
-                if filename_without_ext not in spef_filenames_dict: # Оптимизация: пропускать файлы, отсутствующие в списке SPEF
-                    pbar.update(1)
-                    continue
-
-                raw_date, raw_df = self.readComtrade.read_comtrade(os.path.join(self.raw_path, file))
-                if not raw_df.is_empty():
-                    raw_df = normOsc.normalize_bus_signals(raw_df, filename_without_ext, yes_prase="YES", is_print_error=False)
-                    if raw_df is None:
-                        pbar.update(1)
-                        if is_print_error:
-                            print(f"Предупреждение: В {filename_without_ext} нормализацию провести нельзя, значения не используем.")
-                        continue
-                        
-                    buses_df = self.split_buses(raw_df, file, raw_date) # Использовать общий split_buses согласно вашему комментарию
-                    if buses_df.is_empty():
-                        pbar.update(1)
-                        continue
-                    selected = sorted(spef_filenames_dict[filename_without_ext])
-                    buses_df = buses_df.filter(pl.col("file_name").is_in(selected))
-                    if buses_df.is_empty():
-                        pbar.update(1)
-                        continue
-                    buses_df = self._process_signals_for_SPEF(buses_df)
-
-                    # TODO: Написать cut_out_area_for_SPEF
-                    # В теории, можно по аналогии с поисковой функцией, но пока обойдусь без этого.
-                    # Либо можно по MLsignal_y_2_1 и всем наследникам - но пока что не много размечено осциллограмм.
-                    dataset_dfs.append(buses_df)
-
-                    number_spef_found += 1
-                    pbar.update(1)
-
-        print(f"Количество найденных образцов SPEF = {number_spef_found}")
-        if dataset_dfs:
-            dataset_df = pl.concat(dataset_dfs, how="diagonal")
-        else:
-            dataset_df = pl.DataFrame()
-        dataset_df.write_csv(os.path.join(self.csv_path, csv_name))
-        return dataset_df
-    
-    # TODO: подумать об унификации данной вещи, пока это локальная реализация
     def _process_signals_for_PDR(self, buses_df, is_print_error = False, is_check_PDR = True):
         """Обработка аналоговых сигналов: выбор шинных сборок или кабельных линий, расчет Ib."""
         
@@ -272,9 +230,8 @@ class ComtradeParser():
         processed_groups = []
         
         # Группировка по имени файла
-        unique_files = buses_df['file_name'].unique().to_list()
-        for file_name in unique_files:
-            group_df = buses_df.filter(pl.col('file_name') == file_name)
+        for group_df in buses_df.partition_by("file_name", maintain_order=True):
+            file_name = group_df["file_name"][0]
             
             # 1. Определяем источник напряжения из первой строки группы
             row0 = group_df.row(0, named=True)
@@ -378,15 +335,13 @@ class ComtradeParser():
         Возвращает:
             pd.DataFrame: DataFrame файла comtrade.
         """
-        dataset_df = pl.DataFrame()
-        record, raw_df = self.readComtrade.read_comtrade(file_path)
-        self.check_columns(raw_df)
-        if not raw_df.is_empty():
-            # raw_df = raw_df.reset_index()
-            dataset_df = self.split_buses(raw_df, file_name, record)
+        record, frame = self.readComtrade.read_comtrade(file_path)
+        if record is None or frame is None or frame.is_empty():
+            self.unread_files.add(file_name)
+            self._exclude(file_name, "unreadable or empty pair")
+            return pl.DataFrame()
+        return self.split_buses(frame, file_name, record)
 
-        return dataset_df
-    
     def split_buses(self, raw_df, file_name, record=None):
         return self._split_sections(raw_df, file_name, record, pdr=False)
 
@@ -730,185 +685,25 @@ class ComtradeParser():
         return ml_signals
 
     def cut_out_area(self, buses_df: pl.DataFrame, samples_before: int, samples_after: int) -> pl.DataFrame:
-        """
-        Функция отсекает участки, не содержащие сигналов ML, оставляя до и после них заданную границу.
+        """Keep windows around active ML labels, or the unnumbered centre slice."""
+        labels = [pl.col(name) == 1 for name in self.ml_all if name in buses_df.columns]
+        groups = []
+        for group in buses_df.partition_by("file_name", maintain_order=True):
+            hits = (group.select(pl.any_horizontal(labels).fill_null(False)).to_series().arg_true().to_numpy()
+                    if labels else np.empty(0, dtype=np.int64))
+            groups.append(_windows(group, hits, samples_before, samples_after, number_empty=False))
+        return pl.concat(groups) if groups else pl.DataFrame()
 
-        Аргументы:
-            buses_df (pl.DataFrame): DataFrame для обработки
-            samples_before (int): количество отсчетов для отсечения до первого сигнала ML.
-            samples_after (int): количество отсчетов для отсечения после последнего сигнала ML.
-            
-        Возвращает:
-            pl.DataFrame: DataFrame с вырезанными участками.
-        """
-        dataset_dfs = []
-        unique_files = buses_df['file_name'].unique().to_list()
-        
-        for file_name in unique_files:
-            bus_df = buses_df.filter(pl.col('file_name') == file_name)
-            
-            filtered_column_names = [col for col in bus_df.columns if col in self.ml_all]
-            
-            if not filtered_column_names:
-                # No ML columns, so no events.
-                # Fallback to middle slice logic
-                if len(bus_df) > samples_before + samples_after:
-                    middle = len(bus_df) // 2
-                    start = max(0, middle - samples_before)
-                    end = min(len(bus_df), middle + samples_after + 1)
-                    truncated_dataset = bus_df.slice(start, end - start)
-                else:
-                    truncated_dataset = bus_df
-                dataset_dfs.append(truncated_dataset)
-                continue
-
-            expr = pl.lit(False)
-            for col in filtered_column_names:
-                expr = expr | (pl.col(col) == 1)
-            
-            bus_df = bus_df.with_columns(expr.alias("is_save_base"))
-            
-            bus_df = bus_df.with_row_index("row_idx")
-            save_indices = bus_df.filter(pl.col("is_save_base"))["row_idx"].to_list()
-            
-            if not save_indices:
-                 # No events
-                if len(bus_df) > samples_before + samples_after:
-                    middle = len(bus_df) // 2
-                    start = max(0, middle - samples_before)
-                    end = min(len(bus_df), middle + samples_after + 1)
-                    truncated_dataset = bus_df.slice(start, end - start)
-                else:
-                    truncated_dataset = bus_df
-                dataset_dfs.append(truncated_dataset)
-                continue
-            
-            # Create mask
-            is_save = np.zeros(len(bus_df), dtype=bool)
-            
-            for idx in save_indices:
-                start = max(0, idx - samples_before)
-                end = min(len(bus_df) - 1, idx + samples_after)
-                is_save[start:end+1] = True
-                
-            truncated_dataset = bus_df.filter(pl.lit(is_save))
-            
-            # Assign event numbers
-            if not truncated_dataset.is_empty():
-                 truncated_dataset = truncated_dataset.with_columns(
-                     (pl.col("row_idx").diff().fill_null(1) != 1).cum_sum().alias("event_group")
-                 )
-                 
-                 truncated_dataset = truncated_dataset.with_columns(
-                     (pl.col("file_name") + " _event N" + pl.col("event_group").cast(pl.Utf8)).alias("file_name")
-                 )
-            
-            # Drop temp cols
-            cols_to_drop = ["is_save_base", "row_idx", "event_group"]
-            existing_cols_to_drop = [col for col in cols_to_drop if col in truncated_dataset.columns]
-            if existing_cols_to_drop:
-                 truncated_dataset = truncated_dataset.drop(existing_cols_to_drop)
-                 
-            dataset_dfs.append(truncated_dataset)
-            
-        if dataset_dfs:
-            return pl.concat(dataset_dfs, how="diagonal")
-        else:
-            return pl.DataFrame()
-    
-    # TODO: переписать функции, обобщить. Чтобы набор / обработка столбцов была параметром.
-    # К тому же, раньше функция прост расширяла. А это регистрирует изменения (0-1 и 1-0) и расширяет вокруг них.
     def cut_out_area_for_PDR(self, buses_df: pl.DataFrame, samples_before: int, samples_after: int) -> pl.DataFrame:
-        """
-        Обрабатывает DataFrame, регистрируя факты изменения сигнала (0→1 и 1→0)
-        и расширяя зону вокруг изменений на заданное число отсчётов.
+        """Keep both PDR edges. A complete source with no edges retains event zero."""
+        groups = []
+        for group in self._pdr_groups(buses_df):
+            signal = group["rPDR PS"]
+            hits = (signal != signal.shift(1, fill_value=False)).arg_true().to_numpy()
+            group = group.drop(["rPDR A", "rPDR B", "rPDR C"], strict=False)
+            groups.append(_windows(group, hits, samples_before, samples_after, number_empty=True))
+        return pl.concat(groups) if groups else pl.DataFrame()
 
-        Сигнал для обнаружения изменений определяется по следующей логике:
-        1. Если столбец "rPDR PS" существует и полон, используется он (1 если значение == 1, иначе 0).
-        2. Иначе, если столбцы "rPDR A", "rPDR B", "rPDR C" полны,
-           сигнал равен 1 только если все три столбца равны 1, иначе 0.
-        3. Иначе (если ни один из источников сигнала не доступен), группа исключается.
-
-        Аргументы:
-            buses_df (pl.DataFrame): Исходный DataFrame с данными. Должен содержать столбец 'file_name'.
-            samples_before (int): Количество строк до точки изменения, которые надо включить.
-            samples_after (int): Количество строк после точки изменения, которые надо включить.
-
-        Возвращает:
-            pl.DataFrame: Обработанный DataFrame с выделенными зонами и новым столбцом change_event.
-                          Строки из разных исходных файлов могут быть перемешаны, но сгруппированы по событиям.
-        """
-        dataset_dfs = []
-        
-        for bus_df in buses_df.partition_by("file_name", maintain_order=True):
-            signal = _pdr_signal(bus_df)
-            if signal is None:
-                continue
-            bus_df = bus_df.with_columns(signal.alias("rPDR PS"), signal.alias("signal"))
-
-            # Determine the previous signal state to detect changes
-            bus_df = bus_df.with_columns(pl.col("signal").shift(1).fill_null(False).alias("prev_signal"))
-
-            # Register changes in 'change_event': "0-1" or "1-0"
-            bus_df = bus_df.with_columns(
-                pl.when((pl.col("prev_signal") == False) & (pl.col("signal") == True))
-                .then(pl.lit("0-1"))
-                .when((pl.col("prev_signal") == True) & (pl.col("signal") == False))
-                .then(pl.lit("1-0"))
-                .otherwise(pl.lit(None))
-                .alias("change_event")
-            )
-
-            # Find indices where a change occurred
-            bus_df = bus_df.with_row_index("row_idx")
-            change_indices = bus_df.filter(pl.col("change_event").is_not_null())["row_idx"].to_list()
-
-            ranges = []
-            for idx in change_indices:
-                 start_idx = max(0, idx - samples_before)
-                 end_idx = min(len(bus_df) - 1, idx + samples_after)
-                 ranges.append((start_idx, end_idx))
-            
-            if not ranges:
-                # Handle case where no events were found
-                if len(bus_df) > samples_before + samples_after:
-                    middle = len(bus_df) // 2
-                    start = max(0, middle - samples_before)
-                    end = min(len(bus_df), middle + samples_after + 1)
-                    truncated_dataset = bus_df.slice(start, end - start)
-                else:
-                    truncated_dataset = bus_df
-            else:
-                # Create mask
-                is_save = np.zeros(len(bus_df), dtype=bool)
-                for start, end in ranges:
-                    is_save[start:end+1] = True
-                
-                truncated_dataset = bus_df.filter(pl.lit(is_save))
-
-            # Assign event numbers
-            if not truncated_dataset.is_empty():
-                 truncated_dataset = truncated_dataset.with_columns(
-                     (pl.col("row_idx").diff().fill_null(1) != 1).cum_sum().alias("event_group")
-                 )
-                 
-                 truncated_dataset = truncated_dataset.with_columns(
-                     (pl.col("file_name") + " _event N" + pl.col("event_group").cast(pl.Utf8)).alias("file_name")
-                 )
-
-            # Drop temporary columns
-            cols_to_drop = ["is_save", "prev_signal", "signal", "rPDR A", "rPDR B", "rPDR C", "row_idx", "event_group", "change_event"]
-            existing_cols_to_drop = [col for col in cols_to_drop if col in truncated_dataset.columns]
-            if existing_cols_to_drop:
-                 truncated_dataset = truncated_dataset.drop(existing_cols_to_drop)
-
-            dataset_dfs.append(truncated_dataset)
-
-        if dataset_dfs:
-            return pl.concat(dataset_dfs, how="diagonal")
-        else:
-            return pl.DataFrame()
-    
     def get_simple_dataset(self, dataset_df: pl.DataFrame, csv_name='dataset_simpl.csv'):
         """ 
         Создание новых столбцов для упрощенной версии. Формируется только 4 группы сигналов:

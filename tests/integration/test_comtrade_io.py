@@ -6,6 +6,7 @@ COMTRADE файлов (.cfg и .dat).
 """
 
 import pytest
+from pathlib import Path
 import sys
 import os
 import tempfile
@@ -213,10 +214,10 @@ class TestReadComtradeWithMocks:
         """Тест успешного чтения с mock-объектом."""
         reader = ReadComtrade()
         
-        with patch('osc_tools.data_management.comtrade_processing.Comtrade') as mock_comtrade_class:
+        with patch('osc_tools.io.oscillogram.load_oscillogram') as load_record:
             # Создаём mock объект Comtrade
             mock_comtrade_instance = MagicMock()
-            mock_comtrade_class.return_value = mock_comtrade_instance
+            load_record.return_value = mock_comtrade_instance
             
             # Mock для to_dataframe()
             mock_df = pd.DataFrame({
@@ -239,27 +240,27 @@ class TestReadComtradeWithMocks:
             assert not df.empty, "DataFrame не должен быть пустым"
     
     def test_read_comtrade_calls_load_method(self):
-        """Тест что метод load() вызывается с правильным аргументом."""
+        """Тест что единый загрузчик вызывается с правильным аргументом."""
         reader = ReadComtrade()
         filename = 'test_oscillogram.cfg'
         
-        with patch('osc_tools.data_management.comtrade_processing.Comtrade') as mock_comtrade_class:
+        with patch('osc_tools.io.oscillogram.load_oscillogram') as load_record:
             mock_comtrade_instance = MagicMock()
-            mock_comtrade_class.return_value = mock_comtrade_instance
+            load_record.return_value = mock_comtrade_instance
             mock_comtrade_instance.to_dataframe.return_value = pd.DataFrame()
             
             reader.read_comtrade(filename)
             
             # Проверяем, что load был вызван с правильным аргументом
-            mock_comtrade_instance.load.assert_called_once_with(filename)
+            load_record.assert_called_once_with(Path(filename), dat_path=None)
     
     def test_read_comtrade_realistic_data_with_mock(self):
         """Тест с реалистичным DataFrame (симуляция осциллограммы)."""
         reader = ReadComtrade()
         
-        with patch('osc_tools.data_management.comtrade_processing.Comtrade') as mock_comtrade_class:
+        with patch('osc_tools.io.oscillogram.load_oscillogram') as load_record:
             mock_comtrade_instance = MagicMock()
-            mock_comtrade_class.return_value = mock_comtrade_instance
+            load_record.return_value = mock_comtrade_instance
             
             # Создаём реалистичный DataFrame
             mock_df = pd.DataFrame({
@@ -290,10 +291,8 @@ class TestReadComtradeErrorHandlingWithMocks:
         """Тест обработки FileNotFoundError."""
         reader = ReadComtrade()
         
-        with patch('osc_tools.data_management.comtrade_processing.Comtrade') as mock_comtrade_class:
-            mock_comtrade_instance = MagicMock()
-            mock_comtrade_class.return_value = mock_comtrade_instance
-            mock_comtrade_instance.load.side_effect = FileNotFoundError("File not found")
+        with patch('osc_tools.io.oscillogram.load_oscillogram') as load_record:
+            load_record.side_effect = FileNotFoundError("File not found")
             
             result = reader.read_comtrade('nonexistent.cfg')
             
@@ -309,10 +308,8 @@ class TestReadComtradeErrorHandlingWithMocks:
         """Тест обработки ValueError (неправильный формат файла)."""
         reader = ReadComtrade()
         
-        with patch('osc_tools.data_management.comtrade_processing.Comtrade') as mock_comtrade_class:
-            mock_comtrade_instance = MagicMock()
-            mock_comtrade_class.return_value = mock_comtrade_instance
-            mock_comtrade_instance.load.side_effect = ValueError("Invalid format")
+        with patch('osc_tools.io.oscillogram.load_oscillogram') as load_record:
+            load_record.side_effect = ValueError("Invalid format")
             
             result = reader.read_comtrade('bad_file.cfg')
             
@@ -326,10 +323,8 @@ class TestReadComtradeErrorHandlingWithMocks:
         """Тест обработки любых исключений."""
         reader = ReadComtrade()
         
-        with patch('osc_tools.data_management.comtrade_processing.Comtrade') as mock_comtrade_class:
-            mock_comtrade_instance = MagicMock()
-            mock_comtrade_class.return_value = mock_comtrade_instance
-            mock_comtrade_instance.load.side_effect = RuntimeError("Unexpected error")
+        with patch('osc_tools.io.oscillogram.load_oscillogram') as load_record:
+            load_record.side_effect = RuntimeError("Unexpected error")
             
             result = reader.read_comtrade('corrupted.cfg')
             
@@ -344,10 +339,8 @@ class TestReadComtradeErrorHandlingWithMocks:
         reader = ReadComtrade()
         test_filename = "oscillogram_2025_11_21.cfg"
         
-        with patch('osc_tools.data_management.comtrade_processing.Comtrade') as mock_comtrade_class:
-            mock_comtrade_instance = MagicMock()
-            mock_comtrade_class.return_value = mock_comtrade_instance
-            mock_comtrade_instance.load.side_effect = RuntimeError("Corrupted file")
+        with patch('osc_tools.io.oscillogram.load_oscillogram') as load_record:
+            load_record.side_effect = RuntimeError("Corrupted file")
             
             reader.read_comtrade(test_filename)
             
