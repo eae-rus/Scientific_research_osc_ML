@@ -27,6 +27,23 @@ def package(tmp_path):
     return folder
 
 
+def test_pipeline_documentation(package: Path) -> None:
+    import tomllib
+
+    guide = (package / "README.md").read_text(encoding="utf8")
+    version = tomllib.loads((package / "pyproject.toml").read_text(encoding="utf8"))[
+        "project"
+    ]["version"]
+    for required in (
+        version,
+        "--digital-only",
+        "CheckedPrecompute",
+        "audit_release",
+        "trailing-window-1",
+    ):
+        assert required in guide
+
+
 def cli(folder, *options, lightweight=False, expected=0):
     env = {
         k: v

@@ -14,6 +14,7 @@ from .phasor import (
 )
 from .polar import calculate_polar_features
 
+FORMULA = "trailing-window-1"
 FFT_WINDOW = 32
 SAMPLING_RATE = 1600
 RAW_CHANNELS = ("IA", "IB", "IC", "IN", "UA", "UB", "UC", "UN")
@@ -30,11 +31,16 @@ def feature_frame(
     num_harmonics: int,
     phase_polar_h1_angle_only: bool,
     window: int = FFT_WINDOW,
+    *,
+    historical: bool = False,
 ) -> pl.DataFrame:
     """Признаки для групп (отсчёты × 8) в порядке IA…IN, UA…UN.
 
     Значения и маску отсутствующих каналов задаёт вызывающий режим.
     Окно window в отсчётах, шаг 1. Углы в радианах. Между группами окна не переносятся.
+    Отсутствие задаёт маска группы. При наличии нейтрали её нулевое
+    измерение тоже значимо. Опора первой гармоники выбирается в конце
+    каждого окна. historical воспроизводит выбор по всей записи.
     """
     target_cols = get_target_columns("base")
     # Имена колонок для расчётных признаков
@@ -80,12 +86,24 @@ def feature_frame(
 
         ua_phasor = phasors[4][:, 0]
         ia_phasor = phasors[0][:, 0]
-        ua_mag = np.nanmean(np.abs(ua_phasor))
-        if ua_mag > 1e-4:
-            ref_phasor = ua_phasor
+        if historical:
+            ref_phasor = (
+                ua_phasor
+                if np.nanmean(np.abs(ua_phasor)) > 1e-4
+                else ia_phasor
+                if np.nanmean(np.abs(ia_phasor)) > 1e-4
+                else None
+            )
         else:
-            ia_mag = np.nanmean(np.abs(ia_phasor))
-            ref_phasor = ia_phasor if ia_mag > 1e-4 else None
+            # При малом модуле угол неустойчив. Если обе опоры слабы,
+            # оставляем абсолютные углы (единичный фазор с углом 0).
+            ref_phasor = np.where(
+                (not missing_ch[4]) & (np.abs(ua_phasor) > 1e-4),
+                ua_phasor,
+                np.where(
+                    (not missing_ch[0]) & (np.abs(ia_phasor) > 1e-4), ia_phasor, 1 + 0j
+                ),
+            )
 
         phase_polar = calculate_polar_features(complex_features_flat, ref_phasor)
         phase_polar = np.nan_to_num(phase_polar, nan=0.0, posinf=0.0, neginf=0.0)
@@ -126,13 +144,13 @@ def feature_frame(
         i1, i2, i0 = calculate_symmetrical_components(
             phasors[0], phasors[1], phasors[2]
         )
-        if not np.allclose(raw_values[:, 3], 0):
+        if not (np.allclose(raw_values[:, 3], 0) if historical else missing_ch[3]):
             i0 = phasors[3] / 3
 
         u1, u2, u0 = calculate_symmetrical_components(
             phasors[4], phasors[5], phasors[6]
         )
-        if not np.allclose(raw_values[:, 7], 0):
+        if not (np.allclose(raw_values[:, 7], 0) if historical else missing_ch[7]):
             u0 = phasors[7] / 3
 
         components = [i1, i2, i0, u1, u2, u0]

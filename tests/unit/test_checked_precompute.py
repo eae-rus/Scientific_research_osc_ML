@@ -535,3 +535,70 @@ def test_strict_label_header_and_cache(tmp_path: Path) -> None:
     data.with_columns(pl.lit(0).alias("ML_2")).write_csv(run.source)
     with pytest.raises(ValueError, match="extra=.*ML_2"):
         strict.build(tmp_path / "new")
+
+
+@pytest.mark.parametrize("ua_zero", [True, False])
+def test_past_windows_independent_of_future(tmp_path: Path, ua_zero: bool) -> None:
+    run = replace(
+        example(tmp_path, ("BB",)), required_labels=("ML_1_1",), num_harmonics=3
+    )
+    x = np.sin(2 * np.pi * np.arange(40) / 32)
+    data = pl.read_csv(run.source).with_columns(
+        pl.Series("IA", 20 * x),
+        pl.Series("UA BB", 300 * x * (not ua_zero)),
+        pl.col("IB", "IC", "IN", "UB BB", "UC BB", "UN BB") * 0.0,
+    )
+    data.write_csv(run.source)
+    before = run.build(tmp_path / "before")
+    future = data.with_columns(
+        pl.when(pl.col("sample") == 39).then(20.0).otherwise(0.0).alias("IN"),
+        pl.when(pl.col("sample") == 39).then(300.0).otherwise(0.0).alias("UN BB"),
+    )
+    if ua_zero:
+        future = future.with_columns(
+            pl.when(pl.col("sample") >= 35).then(300.0).otherwise(0.0).alias("UA BB")
+        )
+    future.write_csv(run.source)
+    after = run.build(tmp_path / "after")
+    stop = 35 if ua_zero else 39
+    assert before["I0_mag"][31] == after["I0_mag"][31] == 0
+    assert before["U0_mag"][31] == after["U0_mag"][31] == 0
+    assert before["IA_angle"][31] == after["IA_angle"][31] == 0
+    from polars.testing import assert_frame_equal
+
+    assert_frame_equal(
+        before.head(stop), after.head(stop), check_exact=False, abs_tol=1e-7
+    )
+    future.head(32).write_csv(run.source)
+    assert_frame_equal(
+        before.head(32), run.build(tmp_path / "prefix"), check_exact=False, abs_tol=1e-7
+    )
+
+
+def test_sample_text_cannot_collapse(tmp_path: Path) -> None:
+    run = example(tmp_path, ("BB",))
+    raw = pl.read_csv(run.source)
+    raw.with_columns(pl.col("sample").cast(pl.String).str.pad_start(2, "0")).write_csv(
+        run.source
+    )
+    with pytest.raises(ValueError, match="noncanonical sample"):
+        run.build(tmp_path / "bad")
+    assert not (tmp_path / "bad").exists()
+    raw.write_csv(run.source)
+    run.build(tmp_path / "ok")
+    assert run.load(tmp_path / "ok")["sample"].to_list() == list(range(40))
+
+
+def test_formula_revision_invalidates_position_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from osc_tools.features import feature_frame as features
+
+    run = example(tmp_path, ("BB",))
+    cache = tmp_path / "cached"
+    run.build(cache)
+    original = (cache / "features.parquet").read_bytes()
+    monkeypatch.setattr(features, "FORMULA", "next-formula")
+    with pytest.raises(ValueError, match="incompatible"):
+        run.load(cache)
+    assert (cache / "features.parquet").read_bytes() == original

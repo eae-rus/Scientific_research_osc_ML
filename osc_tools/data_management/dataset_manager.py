@@ -20,10 +20,12 @@ import polars as pl
 import numpy as np
 from pathlib import Path
 from typing import List, Optional, Dict, Tuple
-from collections.abc import Iterator
+from collections.abc import Iterator, Callable
+from contextlib import contextmanager
+from . import feature_cache as cache
 from tqdm import tqdm
 
-from osc_tools.ml.labels import clean_labels, add_base_labels, get_target_columns, get_ml_columns
+from osc_tools.ml.labels import clean_labels, add_base_labels, get_ml_columns
 from osc_tools.features.phasor import sliding_window_fft
 from osc_tools.features import feature_frame as features
 
@@ -52,12 +54,17 @@ class DatasetManager:
     # Аналоговые колонки (стандартизированные имена)
     ANALOG_COLS_RAW = list(features.RAW_CHANNELS)
     
-    def __init__(self, data_dir: str, norm_coef_path: Optional[str] = None):
+    def __init__(self, data_dir: str, norm_coef_path: Optional[str] = None, *, historical: bool = False) -> None:
         """
         Args:
             data_dir: Путь к директории с датасетами (обычно 'data/ml_datasets')
             norm_coef_path: Путь к файлу коэффициентов нормализации.
+            historical: Чтение непроверенного CSV и прежние эвристики по всей
+                записи. Только для явного воспроизведения прежних результатов.
         """
+        if type(historical) is not bool:
+            raise TypeError("expected boolean historical flag")
+        self.historical = historical
         self.data_dir = Path(data_dir)
         self.custom_norm_path = Path(norm_coef_path) if norm_coef_path else None
         
@@ -129,7 +136,7 @@ class DatasetManager:
         train_df.write_csv(train_path)
         test_df.write_csv(test_path)
         
-        print(f"[DatasetManager] Разбиение завершено:")
+        print("[DatasetManager] Разбиение завершено:")
         print(f"  Train: {len(train_df):,} строк ({len(train_files)} файлов)")
         print(f"  Test:  {len(test_df):,} строк ({len(test_files)} файлов)")
         
@@ -389,10 +396,10 @@ class DatasetManager:
     ) -> Path:
         """
         Создает CSV файл с предрассчитанными признаками для тестовой выборки.
-        
+
         Структура колонок:
         1. Метаданные: sample, file_name
-        2. Raw аналоговые (8): IA, IB, IC, IN, UA, UB, UC, UN  
+        2. Raw аналоговые (8): IA, IB, IC, IN, UA, UB, UC, UN
         3. Phase Polar (16 * H): IA_mag/angle для h1, IA_h2_mag/angle для h2 и т.д.
         4. Symmetric Rect (12 * H): I1_re/im для h1, I1_h2_re/im для h2 и т.д.
         5. Symmetric Polar (12 * H): I1_mag/angle для h1, I1_h2_mag/angle для h2 и т.д.
@@ -400,52 +407,142 @@ class DatasetManager:
         7. Power (8): P/Q для IA/IB/IC/IN
         8. Alpha-Beta (6): I_alpha/I_beta/I_zero, U_alpha/U_beta/U_zero
         9. Метки ML_*
-        
+
         Первые 31 точка в расчётных колонках содержат 0 (warmup FFT).
         Валидные данные начинаются с точки 32 (индекс 31).
-        
+
         Args:
-            force: Принудительно пересоздать файл
+            force: Повторить расчёт только для совместимого CSV с манифестом.
             num_harmonics: Количество гармоник для предрасчёта
             output_filename: Имя выходного precomputed файла
             source_split: Исходный split для предрасчёта ('train' или 'test')
             phase_polar_h1_angle_only: Если True, для phase_polar сохраняет угол только 1-й гармоники
-            
+
         Returns:
             Путь к созданному файлу
         """
-        split = str(source_split or 'test').strip().lower()
-        if split not in ('train', 'test'):
-            raise ValueError(f"Неподдерживаемый source_split: {source_split}. Ожидается 'train' или 'test'.")
+        with self.open_precomputed(
+            source_split,
+            output_filename,
+            num_harmonics,
+            phase_polar_h1_angle_only,
+            force=force,
+        ) as (path, _, _):
+            return path
 
-        default_output = self.PRECOMPUTED_TEST_CSV if split == 'test' else self.PRECOMPUTED_TRAIN_CSV
-        output_name = output_filename or default_output
-        output_path = self.data_dir / output_name
-        
-        if output_path.exists() and not force:
-            print(f"[DatasetManager] Найден существующий файл: {output_path.name}")
-            return output_path
-        
-        num_harmonics = max(1, int(num_harmonics))
-        print(f"[DatasetManager] Создание предрассчитанного {split}-датасета (гармоники={num_harmonics})...")
-        
-        # Убеждаемся что train/test разделение существует
-        train_path, test_path = self.ensure_train_test_split()
-        source_path = test_path if split == 'test' else train_path
-        
-        # Загружаем тестовые данные
-        test_df = pl.read_csv(source_path, infer_schema_length=50000, null_values=["NA", "nan", "null", ""])
+    @contextmanager
+    def open_precomputed(
+        self,
+        split: str,
+        filename: str | None = None,
+        harmonics: int | None = None,
+        h1_only: bool | None = None,
+        *,
+        force: bool = False,
+    ) -> Iterator[tuple[Path, str, Callable[[], pl.DataFrame]]]:
+        """Validate before reuse. The returned reader is valid only inside the context."""
+        split = str(split or "test").strip().lower()
+        if split not in ("train", "test"):
+            raise ValueError(f"unsupported source_split: {split}")
+        test = split == "test"
+        source = self.data_dir / (self.TEST_CSV if test else self.TRAIN_CSV)
+        default = self.PRECOMPUTED_TEST_CSV if test else self.PRECOMPUTED_TRAIN_CSV
+        output = self.data_dir / (filename or default)
+        manifest = output.with_name(output.name + ".manifest.json")
+        exists = (
+            output.exists()
+            or output.is_symlink()
+            or manifest.exists()
+            or manifest.is_symlink()
+        )
+        if self.historical:
+            if manifest.exists() or manifest.is_symlink():
+                raise ValueError("historical mode requires a separate legacy CSV")
+            if not output.exists() or force:
+                if exists:
+                    raise ValueError("use a new filename for historical reproduction")
+                frame = self._calculate_csv(source, harmonics or 9, bool(h1_only))
+                with output.open("xb") as stream:
+                    frame.write_csv(stream)
+            yield (
+                output,
+                cache.digest(output),
+                lambda: pl.read_csv(output, infer_schema_length=50000),
+            )
+            return
+
+        info = cache.read_manifest(manifest) if exists else {}
+        stored = info.get("inputs", {})
+        if harmonics is None:
+            harmonics = stored.get("harmonics", 9)
+        if h1_only is None:
+            h1_only = stored.get("h1_only", False)
+        if (
+            type(harmonics) is not int
+            or not 1 <= harmonics <= self.FFT_WINDOW // 2
+            or type(h1_only) is not bool
+        ):
+            raise ValueError("invalid CSV feature options")
+
+        def signature() -> dict:
+            norm = self.custom_norm_path or self._get_norm_coef_path()
+            return {
+                "schema": "dataset-manager-csv-1",
+                **cache.calculation_inputs(
+                    source,
+                    norm if self.custom_norm_path or norm.exists() else None,
+                    split,
+                    harmonics,
+                    h1_only,
+                    self.FFT_WINDOW,
+                    self.SAMPLING_RATE,
+                ),
+            }
+
+        expected = signature()
+        if exists and force:
+            # Even force must not replace a different split, calculation or damaged output.
+            with cache.verified_payload(output, info, expected):
+                pass
+        if not exists or force:
+            frame = self._calculate_csv(source, harmonics, h1_only)
+            info = cache.publish_csv(
+                output, manifest, frame, expected, signature, replace=exists
+            )
+            del frame
+        with cache.verified_payload(output, info, expected) as stream:
+
+            def load() -> pl.DataFrame:
+                stream.seek(0)
+                return pl.read_csv(
+                    stream,
+                    schema_overrides={"file_name": pl.String, "sample": pl.Int64},
+                    infer_schema_length=50000,
+                )
+
+            yield output, info["sha256"], load
+
+    def _calculate_csv(
+        self, source_path: Path, num_harmonics: int, phase_polar_h1_angle_only: bool
+    ) -> pl.DataFrame:
+        test_df = pl.read_csv(
+            source_path,
+            infer_schema_length=50000,
+            schema_overrides=None
+            if self.historical
+            else {"file_name": pl.String, "sample": pl.String},
+            null_values=["NA", "nan", "null", ""],
+        )
+        if not self.historical:
+            if test_df.is_empty() or test_df["file_name"].null_count():
+                raise ValueError("empty source or missing file_name")
+            test_df = cache.numeric_samples(test_df)
         test_df = clean_labels(test_df)
         test_df = add_base_labels(test_df)
-        
+
         # Определяем колонки
         analog_cols = self._get_standardized_columns(test_df)
         ml_cols = get_ml_columns(test_df)
-        target_cols = get_target_columns('base')
-        
-        print(f"  Аналоговые колонки: {analog_cols}")
-        print(f"  Количество ML меток: {len(ml_cols)}")
-        
         # Загружаем коэффициенты нормализации
         norm_coef_path = self._get_norm_coef_path()
         norm_df = None
@@ -454,55 +551,49 @@ class DatasetManager:
                 norm_df = pl.read_csv(norm_coef_path, infer_schema_length=0)
                 print(f"  Коэффициенты нормализации: {norm_coef_path.name}")
             except Exception as e:
+                if not self.historical:
+                    raise
                 print(f"  Предупреждение: не удалось загрузить коэффициенты: {e}")
-        
-        def legacy_groups() -> Iterator[tuple[pl.DataFrame, np.ndarray, np.ndarray]]:
-            # Обрабатываем по файлам для прогресса
-            unique_files = test_df['file_name'].unique().to_list()
-            print(f"  Обработка {len(unique_files)} файлов...")
 
-            for fname in tqdm(unique_files, desc="Предрасчёт признаков"):
-                file_data = test_df.filter(pl.col('file_name') == fname)
-
-                # Извлекаем сырые аналоговые данные
-                raw_values = file_data.select(analog_cols).to_numpy().astype(np.float32)
-
-                # Заполняем NaN нулями
-                raw_values = np.nan_to_num(raw_values, nan=0.0)
-
-                # Определяем каналы, физически отсутствующие в осциллограмме
-                # (полностью нулевые → FFT и все производные будут нулевыми)
-                missing_ch = np.all(np.abs(raw_values) < 1e-10, axis=0)  # (8,)
+        def groups() -> Iterator[tuple[pl.DataFrame, np.ndarray, np.ndarray]]:
+            if self.historical:
+                frames = (
+                    test_df.filter(pl.col("file_name") == name)
+                    for name in test_df["file_name"].unique().to_list()
+                )
+            else:
+                frames = test_df.partition_by("file_name", maintain_order=True)
+            for file_data in tqdm(frames, desc="Предрасчёт признаков"):
+                fname = file_data["file_name"][0]
+                analog = file_data.select(analog_cols)
+                raw_values = analog.to_numpy().astype(np.float32)
+                if self.historical:
+                    raw_values = np.nan_to_num(raw_values, nan=0.0)
+                    missing_ch = np.all(np.abs(raw_values) < 1e-10, axis=0)
+                else:
+                    # Измеренный ноль не означает отсутствия канала. Разрывы
+                    # внутри измерения нельзя дополнять нулями перед БПФ.
+                    cache.check_sample_step(file_data)
+                    missing_ch = np.asarray(analog.null_count().row(0)) == analog.height
+                    raw_values[:, missing_ch] = 0
+                    if not np.isfinite(raw_values).all():
+                        raise ValueError(
+                            f"{fname}: incomplete or non-finite analog samples"
+                        )
                 # Применяем нормализацию (если доступна)
                 if norm_df is not None:
                     raw_values = self._apply_normalization(raw_values, fname, norm_df)
 
                 yield file_data, raw_values, missing_ch
 
-        result_df = features.feature_frame(
-            legacy_groups(), ml_cols, num_harmonics, phase_polar_h1_angle_only, self.FFT_WINDOW
+        return features.feature_frame(
+            groups(),
+            ml_cols,
+            num_harmonics,
+            phase_polar_h1_angle_only,
+            self.FFT_WINDOW,
+            historical=self.historical,
         )
-        print("  Сохранение CSV...")
-        result_df.write_csv(output_path)
-
-        print(f"[DatasetManager] Сохранено {len(result_df):,} строк в {output_path.name}")
-        print(f"  Структура: {result_df.shape[1]} колонок")
-
-        # Выводим информацию о колонках
-        print(f"  - Метаданные: sample, file_name")
-        print(f"  - Raw аналоговые (8): IA...UN")
-        if phase_polar_h1_angle_only:
-            print(f"  - Phase Polar (8 * H + 8): *_mag для всех гармоник, *_angle только для h1")
-        else:
-            print(f"  - Phase Polar (16 * H): *_mag, *_angle")
-        print(f"  - Symmetric Rect (12 * H): *_re, *_im")
-        print(f"  - Symmetric Polar (12 * H): *_mag, *_angle")
-        print(f"  - Phase Complex (16 * H): *_re, *_im")
-        print("  - Power (8): P/Q для IA/IB/IC/IN")
-        print("  - Alpha-Beta (6): I_alpha/I_beta/I_zero, U_alpha/U_beta/U_zero")
-        print(f"  - Метки ({len(target_cols + ml_cols)}): Target_*, ML_*")
-
-        return output_path
 
     def _apply_normalization(
         self, 
@@ -565,7 +656,7 @@ class DatasetManager:
                 
             return result
             
-        except Exception as e:
+        except Exception:
             # Если что-то пошло не так, возвращаем исходные данные
             return raw_values
     
@@ -636,55 +727,20 @@ class DatasetManager:
         else:
             raise ValueError(f"Неизвестный feature_mode: {feature_mode}")
     
+    def _load_split(self, split: str, precomputed: bool, filename: str | None) -> pl.DataFrame:
+        if precomputed:
+            with self.open_precomputed(split, filename) as (_, _, load):
+                return load()
+        train, test = self.ensure_train_test_split()
+        frame = pl.read_csv(train if split == "train" else test, infer_schema_length=50000,
+                            null_values=["NA", "nan", "null", ""])
+        return add_base_labels(clean_labels(frame))
+
     def load_train_df(self, precomputed: bool = False, precomputed_filename: Optional[str] = None) -> pl.DataFrame:
-        """
-        Загружает и подготавливает тренировочный DataFrame.
+        return self._load_split("train", precomputed, precomputed_filename)
 
-        Args:
-            precomputed: Если True, загружает предрассчитанный train-файл
-            precomputed_filename: Имя precomputed CSV (по умолчанию train_precomputed.csv)
-        """
-        self.ensure_train_test_split()
-
-        if precomputed:
-            precomputed_name = precomputed_filename or self.PRECOMPUTED_TRAIN_CSV
-            precomputed_path = self.data_dir / precomputed_name
-            if not precomputed_path.exists():
-                self.create_precomputed_test_csv(output_filename=precomputed_name, source_split='train')
-            return pl.read_csv(precomputed_path, infer_schema_length=50000)
-
-        train_path = self.data_dir / self.TRAIN_CSV
-        df = pl.read_csv(train_path, infer_schema_length=50000, null_values=["NA", "nan", "null", ""])
-        df = clean_labels(df)
-        df = add_base_labels(df)
-        return df
-    
     def load_test_df(self, precomputed: bool = False, precomputed_filename: Optional[str] = None) -> pl.DataFrame:
-        """
-        Загружает и подготавливает тестовый DataFrame.
-        
-        Args:
-            precomputed: Если True, загружает предрассчитанный файл
-            precomputed_filename: Имя precomputed CSV (по умолчанию test_precomputed.csv)
-            
-        Returns:
-            DataFrame с тестовыми данными
-        """
-        self.ensure_train_test_split()
-        
-        if precomputed:
-            precomputed_name = precomputed_filename or self.PRECOMPUTED_TEST_CSV
-            precomputed_path = self.data_dir / precomputed_name
-            if not precomputed_path.exists():
-                self.create_precomputed_test_csv(output_filename=precomputed_name)
-            df = pl.read_csv(precomputed_path, infer_schema_length=50000)
-            return df
-        else:
-            test_path = self.data_dir / self.TEST_CSV
-            df = pl.read_csv(test_path, infer_schema_length=50000, null_values=["NA", "nan", "null", ""])
-            df = clean_labels(df)
-            df = add_base_labels(df)
-            return df
+        return self._load_split("test", precomputed, precomputed_filename)
 
 
 def initialize_datasets(data_dir: str = "data/ml_datasets", force: bool = False) -> DatasetManager:

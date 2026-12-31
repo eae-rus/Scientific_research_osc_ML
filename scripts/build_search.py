@@ -84,7 +84,7 @@ def build(destination, profile="search"):
             shutil.copyfile(metadata, destination / "pyproject.toml")
             (destination / "digital.csv").write_text(
                 "Key,universal_code\nTrip,TRIP\n", encoding="utf8")
-        versions = {"csv":"csv-6", "pipeline":"pipeline-8", "comtrade":"comtrade-7"}
+        versions = {"csv":"csv-6", "pipeline":"pipeline-9", "comtrade":"comtrade-7"}
         return _package(destination, versions[profile], required, [])
     guide = repo / "notebooks/001_run_search_oscillograms_guide.ipynb"
     book = json.loads(guide.read_text(encoding="utf8"))

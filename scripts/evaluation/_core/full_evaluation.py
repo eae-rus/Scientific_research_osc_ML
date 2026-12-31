@@ -7,18 +7,16 @@ batch fallback и иерархическую оценку.
 import time
 import sys
 from pathlib import Path
-from typing import Dict, List, Any, Optional, Tuple
+from typing import Dict, List, Any, Tuple
 
 import numpy as np
-import pandas as pd
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader
 from sklearn.metrics import accuracy_score, f1_score, balanced_accuracy_score, roc_auc_score
 
-from osc_tools.data_management.dataset_manager import DatasetManager
+from scripts.evaluation.evaluation_data import _get_test_data_cached, _test_data_cache as _test_data_cache
 from osc_tools.ml.precomputed_dataset import PrecomputedDataset
-from osc_tools.ml.labels import get_target_columns, prepare_labels_for_experiment
 
 from scripts.evaluation._core.model_utils import (
     _create_model_from_config,
@@ -31,69 +29,6 @@ from scripts.evaluation._core.predictions import _save_predictions_csv
 # Добавляем корень проекта в путь импорта
 ROOT_DIR_PROJECT = Path(__file__).parent.parent.parent.parent
 sys.path.append(str(ROOT_DIR_PROJECT))
-
-# Глобальный кэш для данных тестового датасета (загружается один раз)
-_test_data_cache: Dict[str, Any] = {}
-
-
-def _get_test_data_cached(
-    data_dir: str, 
-    window_size: int = 320,
-    eval_stride: int = 1,
-    norm_coef_path: Optional[str] = None,
-    target_level: str = 'base',
-    eval_split: str = 'test'
-) -> Tuple[Any, List[int], List[str]]:
-    """
-    Возвращает кэшированные данные датасета для выбранного split (PrecomputedDataset).
-    
-    Args:
-        data_dir: Путь к директории с данными
-        window_size: Размер окна
-        eval_stride: Stride между окнами (1 = все точки, default)
-        norm_coef_path: Путь к файлу нормализации
-        target_level: Уровень детализации меток ('base', 'full', 'full_by_levels')
-        eval_split: Сплит для оценки ('test' или 'train')
-    
-    Returns:
-        (eval_df, indices, target_cols)
-    """
-    import polars as pl
-    
-    split = str(eval_split or 'test').strip().lower()
-    if split not in ('test', 'train'):
-        raise ValueError(f"Неподдерживаемый eval_split: {eval_split}. Ожидается 'test' или 'train'.")
-
-    cache_key = f"{data_dir}_{window_size}_{eval_stride}_{norm_coef_path}_{target_level}_{split}"
-    
-    if cache_key not in _test_data_cache:
-        dm = DatasetManager(data_dir, norm_coef_path=norm_coef_path)
-        
-        print(f"[Full Eval] Загрузка {split}-датасета (target_level={target_level})...")
-        if split == 'test':
-            dm.create_precomputed_test_csv(source_split='test')
-            eval_df = dm.load_test_df(precomputed=True)
-        else:
-            dm.create_precomputed_test_csv(source_split='train')
-            eval_df = dm.load_train_df(precomputed=True)
-
-        eval_df = eval_df.with_row_index("row_nr")
-
-        eval_df = prepare_labels_for_experiment(eval_df, target_level)
-        target_cols = get_target_columns(target_level, eval_df)
-        
-        indices = PrecomputedDataset.create_indices(
-            eval_df,
-            window_size=window_size,
-            mode='val',
-            stride=eval_stride
-        )
-        print(f"[Full Eval] Загружено {len(indices):,} точек для split='{split}' (stride={eval_stride}, {len(target_cols)} классов)")
-        
-        _test_data_cache[cache_key] = (eval_df, indices, target_cols)
-    
-    return _test_data_cache[cache_key]
-
 
 def _evaluate_with_batch_fallback(
     model: nn.Module,
@@ -370,6 +305,10 @@ def evaluate_model_full(
     }
 
 
+class EvaluationInputError(ValueError):
+    """An invalid dataset must stop evaluation before any model is scored."""
+
+
 def evaluate_full_test_dataset(
     exp_dir: Path,
     config: Dict[str, Any],
@@ -588,10 +527,16 @@ def evaluate_full_test_dataset(
             target_level = 'base'
         
         norm_coef_path = config.get('data', {}).get('norm_coef_path')
-        test_df, all_indices, target_cols = _get_test_data_cached(
-            data_dir, window_size, eval_stride=1, norm_coef_path=norm_coef_path,
-            target_level=target_level, eval_split=eval_split
-        )
+        try:
+            test_df, all_indices, target_cols = _get_test_data_cached(
+                data_dir, window_size, eval_stride=1, norm_coef_path=norm_coef_path,
+                target_level=target_level, eval_split=eval_split,
+                historical=config.get("data", {}).get("historical_precompute", False),
+                min_harmonics=num_harmonics,
+            )
+
+        except (OSError, ValueError, TypeError) as exc:
+            raise EvaluationInputError(f"Invalid {eval_split} precomputation: {exc}") from exc
 
         results['num_classes'] = len(target_cols)
         
@@ -796,6 +741,8 @@ def evaluate_full_test_dataset(
         
         results['full_eval_time_s'] = time.perf_counter() - start_time
         
+    except EvaluationInputError:
+        raise
     except Exception as e:
         error_msg = f"  [!] Ошибка full evaluation для {exp_dir.name}: {e}"
         print(error_msg)

@@ -23,6 +23,7 @@ import numpy as np
 from typing import List, Union, Optional, Tuple
 
 from osc_tools.ml.labels import get_target_columns
+from osc_tools.ml.window_indices import create_indices
 
 
 class PrecomputedDataset(Dataset):
@@ -301,63 +302,7 @@ class PrecomputedDataset(Dataset):
         
         return x
     
-    @staticmethod
-    def create_indices(
-        df: pl.DataFrame,
-        window_size: int,
-        mode: str = 'val',
-        stride: Optional[int] = None,
-        min_length: Optional[int] = None
-    ) -> List[int]:
-        """
-        Создает индексы для Dataset.
-        
-        Для тестирования обычно используется mode='val' со скользящим окном.
-        
-        Args:
-            df: DataFrame с данными
-            window_size: Размер окна
-            mode: 'val' или 'test' (sliding window)
-            stride: Шаг окна (по умолчанию window_size // 2)
-            min_length: Минимальная длина файла
-            
-        Returns:
-            Список индексов начал окон
-        """
-        if 'file_name' not in df.columns:
-            raise ValueError("DataFrame должен содержать колонку 'file_name'")
-        
-        if min_length is None:
-            min_length = window_size
-        if stride is None:
-            stride = window_size // 2
-        
-        # Добавляем row_nr если нет
-        if 'row_nr' not in df.columns:
-            df = df.with_row_index("row_nr")
-        
-        # Группируем по файлам
-        file_stats = df.group_by("file_name").agg([
-            pl.col("row_nr").min().alias("start_idx"),
-            pl.len().alias("length")
-        ]).sort("start_idx")
-        
-        # Фильтруем короткие файлы
-        valid_files = file_stats.filter(pl.col("length") >= min_length)
-        
-        indices = []
-        
-        for row in valid_files.iter_rows(named=True):
-            start = row['start_idx']
-            length = row['length']
-            
-            # Генерируем окна со скользящим шагом
-            curr = 0
-            while curr + window_size <= length:
-                indices.append(start + curr)
-                curr += stride
-        
-        return indices
+    create_indices = staticmethod(create_indices)
 
 
 def create_precomputed_dataset(
@@ -382,17 +327,12 @@ def create_precomputed_dataset(
     Returns:
         Настроенный PrecomputedDataset
     """
-    from pathlib import Path
     from osc_tools.data_management.dataset_manager import DatasetManager
-    
+
     dm = DatasetManager(data_dir)
-    
-    # Убеждаемся что файл существует
-    dm.create_precomputed_test_csv(num_harmonics=num_harmonics)
-    
-    # Загружаем данные
-    df = dm.load_test_df(precomputed=True)
-    
+    with dm.open_precomputed("test", harmonics=num_harmonics, h1_only=False) as (_, _, load):
+        df = load()
+
     # Создаём индексы
     indices = PrecomputedDataset.create_indices(
         df, window_size=window_size, mode='val'

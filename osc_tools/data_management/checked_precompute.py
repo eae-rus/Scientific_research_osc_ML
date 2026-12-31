@@ -20,7 +20,12 @@ from osc_tools.features.feature_frame import (
 from osc_tools.features.legacy_nominals import LegacyNominals
 from osc_tools.ml.labels import add_base_labels, clean_labels, get_ml_columns
 
-from .feature_cache import checked_frame, digest
+from .feature_cache import (
+    calculation_inputs,
+    check_sample_step,
+    checked_frame,
+    numeric_samples,
+)
 from .source_splits import identity
 from .split_audit import classify_label
 
@@ -210,24 +215,23 @@ class CheckedPrecompute:
         for plan in self.groups.values():
             plan.validate()
         return {
-            "schema": 2,
+            "schema": 3,
             **(
                 {"required_labels": sorted(self.required_labels)}
                 if self.required_labels
                 else {}
             ),
-            "split": self.split,
-            "source": digest(self.source),
-            "nominals": digest(self.nominals),
+            **calculation_inputs(
+                self.source,
+                self.nominals,
+                self.split,
+                self.num_harmonics,
+                self.phase_polar_h1_angle_only,
+                FFT_WINDOW,
+                SAMPLING_RATE,
+            ),
             "allowed": sorted(self.allowed),
             "groups": {name: asdict(plan) for name, plan in self.groups.items()},
-            "harmonics": self.num_harmonics,
-            "h1_only": self.phase_polar_h1_angle_only,
-            "window": FFT_WINDOW,
-            "rate": SAMPLING_RATE,
-            "channels": list(RAW_CHANNELS),
-            "numpy": np.__version__,
-            "polars": pl.__version__,
         }
 
     def load(self, folder: Path) -> pl.DataFrame:
@@ -248,13 +252,7 @@ class CheckedPrecompute:
         bus: int,
     ) -> np.ndarray:
         """Отсчёты × 8 в относительных единицах. Пропуск в обязательном входе запрещён."""
-        samples = group["sample"].to_numpy()
-        # Один file_name задаёт одно непрерывное окно. Не склеиваем разрывы
-        # и не сортируем исходные строки без подтверждённой временной сетки.
-        bad = (samples[1:] <= samples[:-1]) | (np.diff(samples) != 1)
-        if bad.any():
-            i = int(bad.argmax())
-            raise ValueError(f"nonconsecutive samples {samples[i]} -> {samples[i + 1]}")
+        check_sample_step(group)
         plan = self.groups[name]
         quantities = {"IA": "Ip", "IB": "Ip", "IC": "Ip", "IN": "Iz"}
         quantities.update(
@@ -308,7 +306,7 @@ class CheckedPrecompute:
             header
         ):
             raise ValueError("missing keys or duplicate CSV header")
-        schema = {"file_name": pl.String, "sample": pl.Int64}
+        schema = {"file_name": pl.String, "sample": pl.String}
         if inspect or self.required_labels:
             labels = [c for c in header if c.startswith("ML_")]
             if self.required_labels and set(labels) != set(self.required_labels):
@@ -331,7 +329,7 @@ class CheckedPrecompute:
             raise ValueError("missing input rows or keys")
         if "__order" in header:
             raise ValueError("reserved column __order")
-        return data
+        return numeric_samples(data)
 
     def _groups(
         self,
