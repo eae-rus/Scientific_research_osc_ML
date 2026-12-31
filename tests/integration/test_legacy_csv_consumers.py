@@ -1,5 +1,7 @@
 """Isolated stage 10 comparisons. Only temporary CSVs, no release or training."""
 
+from pathlib import Path
+
 import numpy as np
 import polars as pl
 import pytest
@@ -183,3 +185,79 @@ def test_raw_header_and_row_multiplicity(tmp_path):
     second.write_text("file_name,sample,sample\n", encoding="utf8")
     with pytest.raises(ValueError, match="exactly one"):
         compare_csv_layout(first, second)
+
+
+def test_checked_windows_to_parquet_and_back(tmp_path: Path) -> None:
+    from osc_tools.data_management.checked_precompute import (
+        CheckedPrecompute,
+        GroupPlan,
+    )
+    from osc_tools.io.label_projection import LabelProfile
+    from osc_tools.io.position_csv import export_csv
+
+    cfg = tmp_path / "001.cfg"
+    names = [f"I | Bus-2 | phase: {p}" for p in "ABCN"] + [
+        f"U | CableLine-2 | phase: {p}" for p in "ABCN"
+    ]
+    cfg.write_text(
+        "s,d,1999\n10,8A,2D\n"
+        + "".join(
+            f"{i},{name},{name[-1]},,{'A' if i <= 4 else 'V'},1,0,0,-1000,1000,1,1,S\n"
+            for i, name in enumerate(names, 1)
+        )
+        + "1,MLsignal_2_2_1,,,0\n2,MLsignal_2_2_1,,,0\n50\n1\n1600,180\n"
+        "01/01/2000,00:00:00.000000\n01/01/2000,00:00:00.001250\nASCII\n1\n",
+        encoding="ascii",
+    )
+    dat = cfg.with_suffix(".dat")
+    dat.write_text(
+        "".join(
+            f"{n + 1},{625 * n},{n},20,40,0,300,300,300,0,{int(n == 40)},{int(n in (50, 130))}\n"
+            for n in range(180)
+        ),
+        encoding="ascii",
+    )
+    nominal = tmp_path / "nom.csv"
+    nominal.write_text(
+        "name,norm,2Ip_PS,2Ip_base,2Iz_PS,2Iz_base,2Uc_PS,2Uc_base\n001,YES,s,1,s,1,s,50\n",
+        encoding="ascii",
+    )
+    group = "001_Bus 2"
+    profile = LabelProfile(("ML_2_1",), {(group, "ML_2_1"): 2})
+    parser = ComtradeParser(
+        tmp_path, tmp_path, analog_names={"Bus 2": {"all": names}}, discrete_names={}
+    )
+    parser.number_periods = 1
+    frame = parser.create_csv(
+        "windows.csv", is_cut_out_area=True, label_profile=profile
+    )
+    assert frame["sample"].to_list() == [*range(18, 83), *range(98, 163)]
+    ledger = export_csv([pair_record(cfg, "v")], tmp_path / "positions")
+    roles = ["IA", "IB", "IC", "IN", "UA CL", "UB CL", "UC CL", "UN CL"]
+    plan = GroupPlan.from_ledger(
+        "v", ledger, {role: (i, role) for i, role in enumerate(roles, 1)}, voltage="CL"
+    )
+    run = CheckedPrecompute(
+        source=tmp_path / "windows.csv",
+        nominals=nominal,
+        split="test",
+        groups={f"{group} _event N{i}": plan for i in (0, 1)},
+        allowed=("YES",),
+        required_labels=profile.fields,
+        num_harmonics=1,
+    )
+    run.build(tmp_path / "cache")
+    result = run.load(tmp_path / "cache")
+    assert result["sample"].to_list() == frame["sample"].to_list()
+    np.testing.assert_allclose(
+        result["IA"].to_numpy(), frame["sample"].to_numpy() / 20, rtol=1e-7
+    )
+    selected = profile.inspect(
+        read_signals(cfg.read_bytes(), dat.read_bytes(), "ascii"), group
+    )
+    for i, window in enumerate(result.partition_by("file_name", maintain_order=True)):
+        assert window["fft_ready"].to_list() == [False] * 31 + [True] * 34
+        report = selected.compare_window(window)
+        assert report["positions"][2]["different"] == 0
+        assert report["positions"][1]["csv_only"] == [(50 + 80 * i, 50 + 80 * i)]
+        assert report["positions"][1]["dat_only"] == ([(40, 40)] if i == 0 else [])

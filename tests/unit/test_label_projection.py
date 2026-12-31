@@ -167,3 +167,111 @@ def test_checked_projection_rejects_displaced_time_and_empty_windows(
     empty = pl.DataFrame({"file_name": ["001_Bus 2"] * 2, "ML_1": [None, None]})
     with pytest.raises(ValueError, match="no observed ML"):
         p.cut_out_area(empty, 1, 1, label_profile=profile)
+
+
+def test_checked_csv_keeps_original_indices(tmp_path: Path) -> None:
+    p = parser(tmp_path)
+    p.number_periods = 0
+    rows = [[int(i in (2, 3, 8))] for i in range(10)]
+    rec = pair(tmp_path, ["MLsignal_2_2_1"], rows)
+    profile = LabelProfile(("ML_2_1",))
+    frame = p.create_csv("events.csv", True, label_profile=profile)
+    assert frame["sample"].to_list() == [2, 3, 8]
+    stored = pl.read_csv(tmp_path / "events.csv", infer_schema=False)
+    selected = profile.inspect(rec, "001_Bus 2")
+    for window in stored.partition_by("file_name", maintain_order=True):
+        report = selected.compare_window(window)
+        assert report["positions"][1]["different"] == 0
+        assert report["positions"][1]["compared"] == window.height
+    assert "sample" not in p.create_csv("old.csv").columns
+
+
+def test_window_compares_all_candidates_without_assigning(tmp_path: Path) -> None:
+    rec = pair(
+        tmp_path,
+        ["MLsignal_2_1", "other", "MLsignal_2_1"],
+        [[0, 0, 1], [1, 0, 0], [1, 0, 0], [0, 0, 1], [0, 0, 1], [1, 0, 1]],
+    )
+    selection = LabelProfile(("ML_1", "ML_2", "ML_3")).inspect(rec, "001_Bus 2")
+    frame = pl.DataFrame(
+        {
+            "file_name": ["001_Bus 2 _event N7"] * 5,
+            "sample": range(1, 6),
+            "ML_1": ["0", "0", "1", None, "bad"],
+            "ML_2": [1, 0, 0, 0, 0],
+        }
+    )
+    report = selection.compare_window(frame)
+    assert report["absent_fields"] == ["ML_3"]
+    assert report["fields"]["ML_2"]["positions"] == []
+    assert report["fields"]["ML_1"] == {
+        "positions": [1, 3],
+        "missing": 1,
+        "invalid": 1,
+        "ones": 1,
+    }
+    first, second = report["positions"].values()
+    assert first["compared"] == second["compared"] == 3
+    assert first["different"] == 3 and second["different"] == 0
+    assert first["dat_only"] == [(1, 2)] and first["csv_only"] == [(3, 3)]
+    assert not first["selected"] and not second["selected"]
+    assert (
+        selection.compare_window(frame.drop("ML_1"))["positions"][1]["different"]
+        is None
+    )
+    assert (
+        selection.compare_window(frame.with_columns(pl.lit(None).alias("ML_1")))[
+            "positions"
+        ][1]["different"]
+        is None
+    )
+    with pytest.raises(ValueError, match="ambiguous"):
+        selection.project()
+
+
+@pytest.mark.parametrize(
+    "keys", [["01", "2"], [1, 1], [1, 3], [2, 1], [-1, 0], [2, 3], [0.0, 1.0]]
+)
+def test_bad_window_keys(tmp_path: Path, keys: list) -> None:
+    rec = pair(tmp_path, ["MLsignal_2_1"], [[0], [1], [0]])
+    selection = LabelProfile(("ML_1",)).inspect(rec, "001_Bus 2")
+    frame = pl.DataFrame(
+        {"sample": keys, "file_name": ["001_Bus 2"] * 2, "ML_1": [0, 1]}
+    )
+    with pytest.raises(ValueError):
+        selection.compare_window(frame)
+
+
+def test_exact_bus_and_no_d(tmp_path: Path) -> None:
+    rec = pair(tmp_path, ["MLsignal_12_1"], [[0], [1]])
+    selection = LabelProfile(("ML_1",)).inspect(rec, "001_Bus 2")
+    frame = pl.DataFrame(
+        {"sample": [0, 1], "file_name": ["001_Bus 2"] * 2, "ML_1": [0, 1]}
+    )
+    assert selection.compare_window(frame)["positions"] == {}
+    with pytest.raises(ValueError, match="one window"):
+        selection.compare_window(
+            frame.with_columns(pl.lit("001_Bus 12").alias("file_name"))
+        )
+    with pytest.raises(ValueError, match="invalid ML"):
+        parser(tmp_path).cut_out_area(
+            frame.with_columns(pl.lit(2).alias("ML_1")),
+            1,
+            1,
+            label_profile=selection.profile,
+        )
+
+
+def test_incomplete_spef_selection_cannot_publish(tmp_path: Path) -> None:
+    pair(tmp_path, ["MLsignal_2_2_1"], [[1], [0]])
+    check = tmp_path / "checks.csv"
+    check.write_text(
+        "filename,file_name_bus\n001,001_Bus 2\n002,002_Bus 2\n", encoding="utf8"
+    )
+    norm = tmp_path / "norm.csv"
+    norm.write_text("name,norm,2Ip_base\n001,YES,1\n", encoding="utf8")
+    with pytest.raises(ValueError, match="002_Bus 2"):
+        parser(tmp_path).create_csv_for_SPEF(
+            "bad.csv", check, norm, label_profile=LabelProfile(fields())
+        )
+    assert not (tmp_path / "bad.csv").exists()

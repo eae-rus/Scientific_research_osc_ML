@@ -11,6 +11,7 @@ import numpy as np
 import polars as pl
 
 from osc_tools.core.comtrade_custom import Comtrade
+from osc_tools.io.sample_table import check_sample_step, classify_label, numeric_samples
 
 _CODE = re.compile(r"ML_[1-3](?:_[0-9]+)*")
 
@@ -78,7 +79,12 @@ class LabelProfile:
             elif len(available) == 1:
                 selected[name] = available[0]
         return LabelSelection(
-            group, self, dict(candidates), selected, pl.DataFrame(raw)
+            group,
+            self,
+            dict(candidates),
+            selected,
+            pl.DataFrame(raw),
+            record.total_samples,
         )
 
 
@@ -89,6 +95,71 @@ class LabelSelection:
     candidates: dict[str, list[int]]
     selected: dict[str, int]
     physical: pl.DataFrame
+    samples: int | None = None
+
+    def compare_window(self, frame: pl.DataFrame) -> dict:
+        """Audit a single complete bus or event window using zero-based sample indices.
+
+        Compare every candidate, even unresolved repeats. No index shift, filling,
+        inference of origin or choice of label by agreement. Intervals are inclusive.
+        """
+        if frame.is_empty() or not {"file_name", "sample"} <= set(frame.columns):
+            raise ValueError("expected nonempty file_name and sample keys")
+        name = frame["file_name"][0]
+        if (
+            not isinstance(name, str)
+            or frame["file_name"].n_unique() != 1
+            or not re.fullmatch(re.escape(self.group) + r"(?: *_event N[0-9]+)?", name)
+        ):
+            raise ValueError(f"expected one window of {self.group}")
+        frame = numeric_samples(frame)
+        check_sample_step(frame)
+        start, end = frame["sample"][0], frame["sample"][-1]
+        length = self.physical.height if self.samples is None else self.samples
+        if start < 0 or end >= length:
+            raise ValueError("window outside original sample range")
+        self.profile.check_columns(frame.columns)
+        self.profile.check_columns(list(self.candidates))
+        positions = {}
+        fields = {}
+        for column in self.profile.fields:
+            sources = self.candidates.get(column, [])
+            labels = None
+            if column in frame.columns:
+                labels = classify_label(frame[column]).to_numpy()
+                fields[column] = {
+                    "positions": sources,
+                    "missing": int((labels == -1).sum()),
+                    "invalid": int((labels == -2).sum()),
+                    "ones": int((labels == 1).sum()),
+                }
+            for pos in sources:
+                bits = self.physical[f"D__{pos}"].slice(start, frame.height).to_numpy()
+                result = {
+                    "field": column,
+                    "selected": self.selected.get(column) == pos,
+                    "ones": int((bits == 1).sum()),
+                    "compared": 0,
+                    "different": None,
+                }
+                if labels is not None:
+                    valid = labels >= 0
+                    delta = valid & (bits != labels)
+                    result.update(
+                        compared=int(valid.sum()),
+                        different=int(delta.sum()) if valid.any() else None,
+                        csv_only=_intervals(delta & (labels == 1), start),
+                        dat_only=_intervals(delta & (bits == 1), start),
+                    )
+                positions[pos] = result
+        return {
+            "file_name": name,
+            "first": start,
+            "last": end,
+            "fields": fields,
+            "positions": positions,
+            "absent_fields": [k for k in self.profile.fields if k not in fields],
+        }
 
     def project(self) -> pl.DataFrame:
         """Refuse unknown and unresolved D inputs. Missing fields stay absent."""
@@ -99,6 +170,12 @@ class LabelSelection:
         return self.physical.select(
             pl.col(f"D__{pos}").alias(name) for name, pos in self.selected.items()
         )
+
+
+def _intervals(mask: np.ndarray, start: int) -> list[tuple[int, int]]:
+    """Переходы на границах окна не считаются фронтами исходного сигнала."""
+    edges = np.flatnonzero(np.diff(mask, prepend=False, append=False))
+    return [(start + int(a), start + int(b) - 1) for a, b in edges.reshape(-1, 2)]
 
 
 def compare_contacts(

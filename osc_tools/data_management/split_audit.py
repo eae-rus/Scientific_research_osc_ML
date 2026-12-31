@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import csv
 import json
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Mapping
+from itertools import combinations
 from pathlib import Path
 
 import polars as pl
+
+from osc_tools.io.sample_table import check_sample_step, classify_label, numeric_samples
 
 from .source_splits import SplitLinks, identity
 
@@ -84,7 +87,82 @@ def _membership(
     }
 
 
-def _audit_cv(path: Path, expected: set[str], links: SplitLinks) -> dict:
+_Bounds = dict[str, tuple[int, int]]
+
+
+def _bounds(frame: pl.DataFrame) -> _Bounds:
+    """One closed source interval per full name, only after validating all steps."""
+    result = {}
+    for group in numeric_samples(frame).partition_by("file_name", maintain_order=True):
+        name = group["file_name"][0]
+        try:
+            check_sample_step(group)
+        except ValueError as exc:
+            raise ValueError(f"{name}: {exc}") from exc
+        start, end = group["sample"][0], group["sample"][-1]
+        if start < 0:
+            raise ValueError(f"{name}: negative source index")
+        result[name] = (start, end)
+    return result
+
+
+def _sample_overlaps(sides: dict[str, _Bounds]) -> list[dict]:
+    """Count distinct (H, sample) and affected rows without multiplying overlapping windows."""
+    reports = []
+    for left, right in combinations(sides, 2):
+        events = defaultdict(lambda: defaultdict(list))
+        for side in (left, right):
+            for name, (start, end) in sides[side].items():
+                h, bus = identity(name)
+                events[h][start].append((side, bus, 1))
+                events[h][end + 1].append((side, bus, -1))
+        sources = {}
+        disjoint = []
+        for h, changes in sorted(events.items()):
+            active = {left: Counter(), right: Counter()}
+            seen = set()
+            rows = {left: 0, right: 0}
+            shared = same_bus = 0
+            prev = 0
+            for index in sorted(changes):
+                a, b = active[left], active[right]
+                if a and b:
+                    span = index - prev
+                    shared += span
+                    for side, counts in active.items():
+                        rows[side] += span * counts.total()
+                    # У Diff current нет номера шины. Совпадение двух None не доказывает общую шину.
+                    if any(bus is not None and bus in b for bus in a):
+                        same_bus += span
+                for side, bus, delta in changes[index]:
+                    seen.add(side)
+                    active[side][bus] += delta
+                    if not active[side][bus]:
+                        del active[side][bus]
+                prev = index
+            if shared:
+                sources[h] = {"samples": shared, "same_bus": same_bus, "rows": rows}
+            elif len(seen) == 2:
+                disjoint.append(h)
+        reports.append(
+            {
+                "sides": [left, right],
+                "sources": sources,
+                "disjoint_sources": disjoint,
+                "samples": sum(v["samples"] for v in sources.values()),
+                "same_bus": sum(v["same_bus"] for v in sources.values()),
+                "rows": {
+                    side: sum(v["rows"][side] for v in sources.values())
+                    for side in (left, right)
+                },
+            }
+        )
+    return reports
+
+
+def _audit_cv(
+    path: Path, expected: set[str], links: SplitLinks, bounds: _Bounds | None = None
+) -> dict:
     doc = json.loads(path.read_text(encoding="utf-8-sig"))
     folds = doc["folds"]
     if not isinstance(folds, list) or len(folds) < 2:
@@ -106,7 +184,23 @@ def _audit_cv(path: Path, expected: set[str], links: SplitLinks) -> dict:
         ):
             raise ValueError("expected nonempty CV file lists")
         test_counts.update(parts["test"])
-        reports.append({"fold": number, **_membership(expected, parts, links)})
+        report = {"fold": number, **_membership(expected, parts, links)}
+        if bounds is not None:
+            if (
+                report["extra_names"]
+                or report["missing_names"]
+                or report["repeated_names"]
+            ):
+                raise ValueError(
+                    f"fold {number}: incomplete or repeated sample assignments"
+                )
+            report["sample_overlaps"] = _sample_overlaps(
+                {
+                    side: {name: bounds[name] for name in names}
+                    for side, names in parts.items()
+                }
+            )
+        reports.append(report)
     return {
         "folds": reports,
         "declared_counts_match": doc["n_splits"] == len(folds)
@@ -126,11 +220,14 @@ def audit_release(
     links: SplitLinks | None = None,
     caches: Mapping[str, Path] | None = None,
     cv: Path | None = None,
+    sample_overlaps: bool = False,
 ) -> dict:
     """Compare keys in source, disjoint sides and optional legacy CSV caches.
 
     This does not load features, infer event links or establish cache compatibility.
     Each CV fold lists unique full names, while CSV row multiplicity is significant.
+    With sample_overlaps, require contiguous zero-based source coordinates within
+    each group. Shared indices across buses are not evidence of equal signals.
     """
     if not {"train", "test"} <= parts.keys() <= {"train", "validation", "test"}:
         raise ValueError("expected train and test with optional validation")
@@ -151,24 +248,15 @@ def audit_release(
             for part, path in (caches or {}).items()
         },
     }
+    if sample_overlaps:
+        result["sample_overlaps"] = _sample_overlaps(
+            {part: _bounds(frame) for part, frame in frames.items()}
+        )
     if cv is not None:
-        result["cv"] = _audit_cv(cv, expected, links)
+        result["cv"] = _audit_cv(
+            cv, expected, links, _bounds(original) if sample_overlaps else None
+        )
     return result
-
-
-def classify_label(values: pl.Series) -> pl.Series:
-    # Служебные пропуски при чтении DatasetManager не означают отрицательную метку.
-    stripped = values.str.strip_chars()
-    missing = values.is_null() | stripped.str.to_lowercase().is_in(
-        ["", "na", "nan", "null"]
-    )
-    numbers = stripped.cast(pl.Float64, strict=False)
-    valid = numbers.is_in([0.0, 1.0]).fill_null(False)
-    return (
-        numbers.cast(pl.Int8, strict=False)
-        .zip_with(valid, pl.Series([-2], dtype=pl.Int8))
-        .set(missing, -1)
-    )
 
 
 def compare_labels(before: Path, after: Path) -> dict:

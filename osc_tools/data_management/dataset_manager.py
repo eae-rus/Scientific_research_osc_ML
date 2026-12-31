@@ -23,6 +23,7 @@ from typing import List, Optional, Dict, Tuple
 from collections.abc import Iterator, Callable
 from contextlib import contextmanager
 from . import feature_cache as cache
+from osc_tools.io.sample_table import check_sample_step, numeric_samples
 from tqdm import tqdm
 
 from osc_tools.ml.labels import clean_labels, add_base_labels, get_ml_columns
@@ -536,7 +537,7 @@ class DatasetManager:
         if not self.historical:
             if test_df.is_empty() or test_df["file_name"].null_count():
                 raise ValueError("empty source or missing file_name")
-            test_df = cache.numeric_samples(test_df)
+            test_df = numeric_samples(test_df)
         test_df = clean_labels(test_df)
         test_df = add_base_labels(test_df)
 
@@ -573,7 +574,7 @@ class DatasetManager:
                 else:
                     # Измеренный ноль не означает отсутствия канала. Разрывы
                     # внутри измерения нельзя дополнять нулями перед БПФ.
-                    cache.check_sample_step(file_data)
+                    check_sample_step(file_data)
                     missing_ch = np.asarray(analog.null_count().row(0)) == analog.height
                     if missing_ch.all():
                         raise ValueError(f"{fname}: no measured analog channels")

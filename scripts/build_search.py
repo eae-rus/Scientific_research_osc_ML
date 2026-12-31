@@ -25,7 +25,7 @@ CFG_FILES = ("osc_tools/__init__.py", "osc_tools/io/__init__.py", "osc_tools/io/
 )
 CSV_FILES = COMTRADE_FILES + ("osc_tools/io/position_csv.py", "osc_tools/verify_csv.py")
 PIPELINE_FILES = tuple(dict.fromkeys((*CFG_FILES, *CSV_FILES))) + (
-    "osc_tools/io/label_projection.py", "osc_tools/io/frequencies.py", "osc_tools/data_management/pipeline.py",
+    "osc_tools/io/sample_table.py", "osc_tools/io/label_projection.py", "osc_tools/io/frequencies.py", "osc_tools/data_management/pipeline.py",
     "osc_tools/features/__init__.py", "osc_tools/features/position_norm.py",
     "osc_tools/features/legacy_nominals.py", "osc_tools/prepare.py",
     "osc_tools/features/feature_frame.py", "osc_tools/features/phasor.py",
@@ -84,7 +84,7 @@ def build(destination, profile="search"):
             shutil.copyfile(metadata, destination / "pyproject.toml")
             (destination / "digital.csv").write_text(
                 "Key,universal_code\nTrip,TRIP\n", encoding="utf8")
-        versions = {"csv":"csv-6", "pipeline":"pipeline-10", "comtrade":"comtrade-7"}
+        versions = {"csv":"csv-6", "pipeline":"pipeline-11", "comtrade":"comtrade-7"}
         return _package(destination, versions[profile], required, [])
     guide = repo / "notebooks/001_run_search_oscillograms_guide.ipynb"
     book = json.loads(guide.read_text(encoding="utf8"))

@@ -9,6 +9,7 @@ from tqdm import tqdm
 
 from osc_tools.features.normalization import NormOsc
 from osc_tools.io.label_projection import LabelProfile
+from osc_tools.io.sample_table import check_sample_step, classify_label, numeric_samples
 from osc_tools.core.comtrade_custom import Comtrade
 from osc_tools.data_management.comtrade_processing import ReadComtrade
 
@@ -216,6 +217,7 @@ class ComtradeParser():
             if label_profile and bus not in {f"{name}_Bus {b}" for b in self.uses_buses}:
                 raise ValueError(f"SPEF group outside uses_buses: {bus}")
             selected.setdefault(name, set()).add(bus)
+        pending = {bus for buses in selected.values() for bus in buses} if label_profile else set()
         frames = []
         norm = NormOsc(norm_coef_file_path=norm_coef_file_path)
         for cfg, record, raw in self._iter_records(selected=selected, norm=norm, verbose=is_print_error):
@@ -229,7 +231,11 @@ class ComtradeParser():
             if frame.is_empty():
                 self._exclude(cfg.name, "no matching SPEF bus")
                 continue
+            if label_profile:
+                pending.difference_update(frame["file_name"].unique())
             frames.append(frame if label_profile else self._process_signals_for_SPEF(frame))
+        if pending:
+            raise ValueError(f"missing selected SPEF groups: {sorted(pending)}")
         return self._write_frames(frames, csv_name)
 
     def _process_signals_for_PDR(self, buses_df, is_print_error = False, is_check_PDR = True):
@@ -413,6 +419,9 @@ class ComtradeParser():
             section = raw_df.select(columns).rename(lookup)
             if projected is not None and projected.width:
                 section = section.hstack(projected) if columns else projected
+            if label_profile:
+                # Индекс в полном массиве ридера до выделения событий, начиная с нуля.
+                section = section.with_columns(pl.int_range(0, pl.len(),dtype=pl.Int64).alias("sample"))
             section = section.with_columns(pl.lit(group).alias("file_name"))
             # Extra channels retain the unique technical column from dataframe_channel_map.
             frames.append(self.rename_bus_columns(section, is_use_ML=not pdr and label_profile is None, is_use_discrete=pdr,
@@ -684,14 +693,31 @@ class ComtradeParser():
         """Keep windows around active ML labels, or the unnumbered centre slice."""
         if label_profile:
             label_profile.check_columns(buses_df.columns)
+            if "sample" in buses_df.columns:
+                buses_df = numeric_samples(buses_df)
         fields = label_profile.fields if label_profile else self.ml_all
         labels = [pl.col(name) == 1 for name in fields if name in buses_df.columns]
         groups = []
         for group in buses_df.partition_by("file_name", maintain_order=True):
-            if label_profile and not any(name in group.columns and group[name].null_count() < group.height for name in fields):
-                raise ValueError(f"{group['file_name'][0]}: no observed ML fields for window selection")
-            hits = (group.select(pl.any_horizontal(labels).fill_null(False)).to_series().arg_true().to_numpy()
-                    if labels else np.empty(0, dtype=np.int64))
+            if label_profile:
+                if "sample" in group.columns:
+                    check_sample_step(group)
+                active = np.zeros(group.height,dtype=bool)
+                observed = False
+                for name in fields:
+                    if name not in group.columns:
+                        continue
+                    values = classify_label(group[name]).to_numpy()
+                    if (values == -2).any():
+                        raise ValueError(f"{group['file_name'][0]}: invalid ML values in {name}")
+                    observed |= bool((values >= 0).any())
+                    active |= values == 1
+                if not observed:
+                    raise ValueError(f"{group['file_name'][0]}: no observed ML fields for window selection")
+                hits = np.flatnonzero(active)
+            else:
+                hits = (group.select(pl.any_horizontal(labels).fill_null(False)).to_series().arg_true().to_numpy()
+                        if labels else np.empty(0, dtype=np.int64))
             groups.append(_windows(group, hits, samples_before, samples_after, number_empty=False))
         return pl.concat(groups) if groups else pl.DataFrame()
 

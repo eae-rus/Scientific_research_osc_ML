@@ -14,6 +14,18 @@ import numpy as np
 import polars as pl
 
 from osc_tools.features import feature_frame as features
+from osc_tools.io.sample_table import check_sample_step, numeric_samples
+
+__all__ = [
+    "calculation_inputs",
+    "check_sample_step",
+    "checked_frame",
+    "digest",
+    "numeric_samples",
+    "publish_csv",
+    "read_manifest",
+    "verified_payload",
+]
 
 
 def calculation_inputs(
@@ -39,25 +51,6 @@ def calculation_inputs(
         "numpy": np.__version__,
         "polars": pl.__version__,
     }
-
-
-def numeric_samples(frame: pl.DataFrame) -> pl.DataFrame:
-    """Accept only row keys that survive an exact text → Int64 → text round trip."""
-    text = frame["sample"]
-    numbers = text.cast(pl.Int64, strict=False)
-    if numbers.null_count() or not numbers.cast(pl.String).equals(text):
-        raise ValueError("noncanonical sample: expected exact Int64 text")
-    return frame.with_columns(numbers)
-
-
-def check_sample_step(group: pl.DataFrame) -> None:
-    samples = group["sample"].to_numpy()
-    # Один file_name задаёт одно непрерывное окно. Не склеиваем разрывы
-    # и не сортируем исходные строки без подтверждённой временной сетки.
-    bad = (samples[1:] <= samples[:-1]) | (np.diff(samples) != 1)
-    if bad.any():
-        i = int(bad.argmax())
-        raise ValueError(f"nonconsecutive samples {samples[i]} -> {samples[i + 1]}")
 
 
 def digest(path: Path) -> str:

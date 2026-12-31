@@ -248,3 +248,108 @@ def test_synthetic_release_with_disjoint_file_names(tmp_path: Path) -> None:
     assert membership["sides"]["train"]["names"] == 792
     assert len(membership["unknown_sources"]) == 480
     assert not report["links_supplied"]
+
+
+def test_sample_overlap_counts_rows_without_cross_products(tmp_path: Path) -> None:
+    a, b, c, d, e, f, g, h = (
+        "H_Bus 1",
+        "h_Bus 2",
+        "h_Bus 2 _event N1",
+        "H_Bus 12",
+        "X_Bus 0",
+        "x_Bus 0",
+        "Y_Diff current",
+        "y_Diff current",
+    )
+
+    def rows(name: str, start: int, end: int) -> list[tuple[str, str]]:
+        return [(name, str(i)) for i in range(start, end + 1)]
+
+    train = rows(a, 0, 4) + rows(b, 2, 4) + rows(e, 0, 1) + rows(g, 10, 10)
+    test = rows(c, 3, 6) + rows(d, 4, 8) + rows(f, 2, 4) + rows(h, 10, 10)
+    source = write_csv(tmp_path / "main.csv", train + test)
+    parts = {
+        "train": write_csv(tmp_path / "train.csv", train),
+        "test": write_csv(tmp_path / "test.csv", test),
+    }
+    cv = tmp_path / "cv.json"
+    folds = [
+        {"fold": 1, "train_files": [a, b, e, g], "test_files": [c, d, f, h]},
+        {"fold": 2, "train_files": [c, d, f, h], "test_files": [a, b, e, g]},
+    ]
+    cv.write_text(
+        json.dumps({"folds": folds, "n_splits": 2, "total_files": 8}), encoding="utf8"
+    )
+    report = audit_release(source, parts, cv=cv, sample_overlaps=True)
+    (result,) = report["sample_overlaps"]
+    assert result["samples"] == 3 and result["same_bus"] == 2
+    assert result["rows"] == {"train": 5, "test": 4}
+    assert result["sources"]["h"] == {
+        "samples": 2,
+        "same_bus": 2,
+        "rows": {"train": 4, "test": 3},
+    }
+    assert result["sources"]["y"]["same_bus"] == 0
+    assert result["disjoint_sources"] == ["x"]
+    assert report["cv"]["folds"][0]["sample_overlaps"] == [result]
+    assert report["cv"]["folds"][1]["sample_overlaps"][0]["rows"] == {
+        "train": 4,
+        "test": 5,
+    }
+    folds[0]["train_files"].append(a)
+    cv.write_text(
+        json.dumps({"folds": folds, "n_splits": 2, "total_files": 8}), encoding="utf8"
+    )
+    with pytest.raises(ValueError, match="repeated sample"):
+        audit_release(source, parts, cv=cv, sample_overlaps=True)
+
+
+@pytest.mark.parametrize("bad", ["01", "0", "2", "-1"])
+def test_sample_overlap_requires_exact_grid(tmp_path: Path, bad: str) -> None:
+    left = write_csv(tmp_path / "train.csv", [("H_Bus 1", "0"), ("H_Bus 1", bad)])
+    right = write_csv(tmp_path / "test.csv", [("H_Bus 2", "1")])
+    parts = {"train": left, "test": right}
+    assert "sample_overlaps" not in audit_release(left, parts)
+    with pytest.raises(ValueError, match="sample"):
+        audit_release(left, parts, sample_overlaps=True)
+
+
+def test_three_sides_against_direct_count(tmp_path: Path) -> None:
+    from random import Random
+
+    from osc_tools.data_management.source_splits import identity
+
+    rng = Random(781)
+    rows = {}
+    for side in ("train", "validation", "test"):
+        data = []
+        for event in range(45):
+            start = rng.randrange(100)
+            group = f"H{event % 3}_Bus {rng.choice([0, 1, 2, 12])} _event N{event}"
+            data.extend(
+                (group, str(i)) for i in range(start, start + rng.randint(1, 14))
+            )
+        rows[side] = data
+    parts = {
+        side: write_csv(tmp_path / f"{side}.csv", data) for side, data in rows.items()
+    }
+    source = write_csv(
+        tmp_path / "main.csv", [row for side in rows.values() for row in side]
+    )
+    reports = audit_release(source, parts, sample_overlaps=True)["sample_overlaps"]
+    assert len(reports) == 3
+    for result in reports:
+        left, right = result["sides"]
+        keys = {
+            s: [(identity(name)[0], index) for name, index in rows[s]]
+            for s in (left, right)
+        }
+        shared = set(keys[left]) & set(keys[right])
+        assert result["samples"] == len(shared)
+        assert result["rows"] == {s: sum(k in shared for k in keys[s]) for s in keys}
+        by_bus = [
+            {(identity(name), index) for name, index in rows[s]} for s in (left, right)
+        ]
+        assert result["same_bus"] == len(
+            {(h, index) for (h, bus), index in by_bus[0] & by_bus[1]}
+        )

@@ -18,16 +18,14 @@ from osc_tools.features.feature_frame import (
     feature_frame,
 )
 from osc_tools.features.legacy_nominals import LegacyNominals
+from osc_tools.io.sample_table import check_sample_step, classify_label, numeric_samples
 from osc_tools.ml.labels import add_base_labels, clean_labels, get_ml_columns
 
 from .feature_cache import (
     calculation_inputs,
-    check_sample_step,
     checked_frame,
-    numeric_samples,
 )
 from .source_splits import identity
-from .split_audit import classify_label
 
 
 @dataclass(frozen=True)

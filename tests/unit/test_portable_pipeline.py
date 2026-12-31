@@ -42,6 +42,8 @@ def test_pipeline_documentation(package: Path) -> None:
         "trailing-window-1",
         "LabelProfile",
         "compare_contacts",
+        "compare_window",
+        "sample_overlaps",
     ):
         assert required in guide
 
