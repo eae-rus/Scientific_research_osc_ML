@@ -40,6 +40,8 @@ def test_pipeline_documentation(package: Path) -> None:
         "CheckedPrecompute",
         "audit_release",
         "trailing-window-1",
+        "LabelProfile",
+        "compare_contacts",
     ):
         assert required in guide
 

@@ -8,6 +8,8 @@ from tqdm import tqdm
 
 
 from osc_tools.features.normalization import NormOsc
+from osc_tools.io.label_projection import LabelProfile
+from osc_tools.core.comtrade_custom import Comtrade
 from osc_tools.data_management.comtrade_processing import ReadComtrade
 
 
@@ -147,19 +149,22 @@ class ComtradeParser():
         result.write_csv(os.path.join(self.csv_path, csv_name))
         return result
 
-    def create_csv(self, csv_name="dataset.csv", is_cut_out_area=False, is_simple_csv=False):
+    def create_csv(self, csv_name: str="dataset.csv", is_cut_out_area: bool=False, is_simple_csv: bool=False,
+                   *, label_profile: LabelProfile | None = None) -> pl.DataFrame:
         """Preserve the historical ML column selection. Use position_csv for all channels."""
+        if label_profile and is_simple_csv:
+            raise ValueError("simple CSV requires historical ML projection")
         frames = []
         for cfg, record, raw in self._iter_records():
-            frame = self.split_buses(raw, cfg.name, record)
+            frame = self.split_buses(raw, cfg.name, record, label_profile=label_profile)
             if frame.is_empty():
                 self._exclude(cfg.name, "no matching bus")
                 continue
             if is_cut_out_area:
                 window = self._window(record)
-                frame = self.cut_out_area(frame, window, window)
+                frame = self.cut_out_area(frame, window, window, label_profile=label_profile)
             frames.append(frame)
-        return self._write_frames(frames, csv_name, structure=True, simple=is_simple_csv)
+        return self._write_frames(frames, csv_name, structure=label_profile is None, simple=is_simple_csv)
 
     def _pdr_groups(self, frame):
         for group in frame.partition_by("file_name", maintain_order=True):
@@ -199,23 +204,32 @@ class ComtradeParser():
                 frames.append(frame)
         return self._write_frames(frames, csv_name)
 
-    def create_csv_for_SPEF(self, csv_name="dataset_spef.csv", signal_check_results_path="find_oscillograms_with_spef.csv",
-                            norm_coef_file_path="norm_coef.csv", is_cut_out_area=False, is_print_error=False):
-        """Select listed SPEF buses. The historical profile does not cut windows."""
+    def create_csv_for_SPEF(self, csv_name: str="dataset_spef.csv",
+                            signal_check_results_path: str | Path="find_oscillograms_with_spef.csv",
+                            norm_coef_file_path: str | Path="norm_coef.csv",
+                            is_cut_out_area: bool=False, is_print_error: bool=False, *,
+                            label_profile: LabelProfile | None=None) -> pl.DataFrame:
+        """Select listed SPEF buses. Only the historical mode applies the 19-field filter."""
         checks = pl.read_csv(signal_check_results_path, schema_overrides={"filename": pl.String})
         selected = {}
         for name, bus in checks.select("filename", "file_name_bus").iter_rows():
+            if label_profile and bus not in {f"{name}_Bus {b}" for b in self.uses_buses}:
+                raise ValueError(f"SPEF group outside uses_buses: {bus}")
             selected.setdefault(name, set()).add(bus)
         frames = []
         norm = NormOsc(norm_coef_file_path=norm_coef_file_path)
         for cfg, record, raw in self._iter_records(selected=selected, norm=norm, verbose=is_print_error):
-            frame = self.split_buses(raw, cfg.name, record)
-            if not frame.is_empty():
-                frame = frame.filter(pl.col("file_name").is_in(sorted(selected[cfg.stem])))
+            if label_profile:
+                frame = self._split_sections(raw, cfg.name, record, pdr=False,
+                                             label_profile=label_profile, selected=selected[cfg.stem])
+            else:
+                frame = self.split_buses(raw, cfg.name, record)
+                if not frame.is_empty():
+                    frame = frame.filter(pl.col("file_name").is_in(sorted(selected[cfg.stem])))
             if frame.is_empty():
                 self._exclude(cfg.name, "no matching SPEF bus")
                 continue
-            frames.append(self._process_signals_for_SPEF(frame))
+            frames.append(frame if label_profile else self._process_signals_for_SPEF(frame))
         return self._write_frames(frames, csv_name)
 
     def _process_signals_for_PDR(self, buses_df, is_print_error = False, is_check_PDR = True):
@@ -332,20 +346,38 @@ class ComtradeParser():
             return pl.DataFrame()
         return self.split_buses(frame, file_name, record)
 
-    def split_buses(self, raw_df, file_name, record=None):
-        return self._split_sections(raw_df, file_name, record, pdr=False)
+    def split_buses(self, raw_df: pl.DataFrame, file_name: str, record: Comtrade | None=None,
+                    *, label_profile: LabelProfile | None=None) -> pl.DataFrame:
+        return self._split_sections(raw_df, file_name, record, pdr=False, label_profile=label_profile)
 
     def split_buses_for_PDR(self, raw_df, file_name, record=None):
         return self._split_sections(raw_df, file_name, record, pdr=True)
 
-    def _split_sections(self, raw_df, file_name, record, *, pdr):
+    def _split_sections(self, raw_df: pl.DataFrame, file_name: str, record: Comtrade | None,
+                        *, pdr: bool, label_profile: LabelProfile | None=None,
+                        selected: set[str] | None=None) -> pl.DataFrame:
         """Keep physical analog duplicates using the reader's position map only."""
         groups = dict(self.analog_names_dict)
+        if label_profile:
+            if (record is None or record.total_samples != raw_df.height or "Time" not in raw_df.columns
+                    or not np.array_equal(raw_df["Time"].to_numpy(),record.time)):
+                raise ValueError("ML projection requires a complete aligned record")
+            indexed = label_profile.index(record)
+            for number in indexed:
+                group = f"{file_name[:-4]}_Bus {number}"
+                if selected is not None and group not in selected:
+                    continue
+                if number not in self.uses_buses:
+                    raise ValueError(f"ML group outside uses_buses: {group}")
+                groups.setdefault(f"Bus {number}", set())
+        digital_columns = set()
         aliases = {column: column for column in raw_df.columns}
         if hasattr(record, "dataframe_channel_map"):
             for (kind, pos), column in record.dataframe_channel_map().items():
                 if kind == "A" and column in aliases:
                     aliases[column] = record.analog_channel_ids[pos-1]
+                elif label_profile and kind=="D":
+                    digital_columns.add(column)
         # Normalize separators for lookup only. Never run the raw dictionary again.
         for column, name in aliases.items():
             if re.fullmatch(r"\s*[IU]\s*\|\s*(?:Bus|BusBar|CableLine)-\d+\s*\|\s*phase:\s*[ABCN]{1,2}\s*", name):
@@ -359,10 +391,18 @@ class ComtradeParser():
         for bus, names in groups.items():
             labels = set()
             match = re.fullmatch(r"Bus (\d+)", bus)
-            if match and match[1] in self.uses_buses:
+            group = file_name[:-4] + "_" + bus
+            projected = None
+            if label_profile:
+                if selected is not None and group not in selected:
+                    continue
+                if not match or match[1] not in self.uses_buses:
+                    continue
+                projected = label_profile._selection(record,group,indexed.get(match[1],{})).project()
+            elif match and match[1] in self.uses_buses:
                 labels = self.get_PDR_signals(match[1]) if pdr else self.get_ml_signals(match[1])
-            columns = [c for c in raw_df.columns if aliases.get(c, c) in names or c in labels]
-            if not columns:
+            columns = [c for c in raw_df.columns if c not in digital_columns and (aliases.get(c,c) in names or c in labels)]
+            if not columns and (projected is None or not projected.width):
                 continue
             lookup = {}
             occupied = set(columns)
@@ -370,10 +410,12 @@ class ComtradeParser():
                 if aliases[c] in names and aliases[c] not in occupied:
                     lookup[c] = aliases[c]
                     occupied.add(aliases[c])
-            section = raw_df.select(columns).rename(lookup).with_columns(
-                pl.lit(file_name[:-4] + "_" + bus).alias("file_name"))
+            section = raw_df.select(columns).rename(lookup)
+            if projected is not None and projected.width:
+                section = section.hstack(projected) if columns else projected
+            section = section.with_columns(pl.lit(group).alias("file_name"))
             # Extra channels retain the unique technical column from dataframe_channel_map.
-            frames.append(self.rename_bus_columns(section, is_use_ML=not pdr, is_use_discrete=pdr,
+            frames.append(self.rename_bus_columns(section, is_use_ML=not pdr and label_profile is None, is_use_discrete=pdr,
                                                    analog_names=names))
         return pl.concat(frames, how="diagonal") if frames else pl.DataFrame()
 
@@ -595,7 +637,7 @@ class ComtradeParser():
             'ML_3',      # Аварийные события, без уточнения
             'ML_3_1',    # Авария из-за неправильной работы устройства, без уточнения
             'ML_3_2',    # Неисправность терминала
-            'ML_3_3'     # Двухфазное замыкание на землю
+            'ML_3_3'     # Замыкание на землю без уточнения фаз. Двухфазное — ML_3_3_2 (v2.6).
         ]
         
         ml_signals = []
@@ -637,11 +679,17 @@ class ComtradeParser():
         
         return ml_signals
 
-    def cut_out_area(self, buses_df: pl.DataFrame, samples_before: int, samples_after: int) -> pl.DataFrame:
+    def cut_out_area(self, buses_df: pl.DataFrame, samples_before: int, samples_after: int,
+                     *, label_profile: LabelProfile | None=None) -> pl.DataFrame:
         """Keep windows around active ML labels, or the unnumbered centre slice."""
-        labels = [pl.col(name) == 1 for name in self.ml_all if name in buses_df.columns]
+        if label_profile:
+            label_profile.check_columns(buses_df.columns)
+        fields = label_profile.fields if label_profile else self.ml_all
+        labels = [pl.col(name) == 1 for name in fields if name in buses_df.columns]
         groups = []
         for group in buses_df.partition_by("file_name", maintain_order=True):
+            if label_profile and not any(name in group.columns and group[name].null_count() < group.height for name in fields):
+                raise ValueError(f"{group['file_name'][0]}: no observed ML fields for window selection")
             hits = (group.select(pl.any_horizontal(labels).fill_null(False)).to_series().arg_true().to_numpy()
                     if labels else np.empty(0, dtype=np.int64))
             groups.append(_windows(group, hits, samples_before, samples_after, number_empty=False))

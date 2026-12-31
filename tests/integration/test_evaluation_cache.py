@@ -171,3 +171,23 @@ def test_input_changed_during_csv_calculation(
     with pytest.raises(ValueError, match="inputs changed"):
         dm.load_test_df(True)
     assert not list(tmp_path.glob("*precomputed*"))
+
+
+def test_empty_diff_current_is_not_normal(tmp_path: Path) -> None:
+    dm = inputs(tmp_path)
+    name = "H2_Diff current"
+    blank = pl.DataFrame(
+        {
+            "file_name": [name] * 641,
+            "sample": range(641),
+            **{key: [None] * 641 for key in (*dm.ANALOG_COLS_RAW, "ML_1")},
+        }
+    )
+    blank.write_csv(tmp_path / "test.csv")
+    with pytest.raises(ValueError, match="Diff current: no measured analog"):
+        dm.load_test_df(True)
+    assert not (tmp_path / dm.PRECOMPUTED_TEST_CSV).exists()
+    old = DatasetManager(str(tmp_path), historical=True).load_test_df(
+        True, "historical.csv"
+    )
+    assert old["Target_Normal"].sum() == 641

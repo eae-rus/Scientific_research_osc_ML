@@ -487,7 +487,7 @@ class DatasetManager:
         def signature() -> dict:
             norm = self.custom_norm_path or self._get_norm_coef_path()
             return {
-                "schema": "dataset-manager-csv-1",
+                "schema": "dataset-manager-csv-2",
                 **cache.calculation_inputs(
                     source,
                     norm if self.custom_norm_path or norm.exists() else None,
@@ -575,6 +575,8 @@ class DatasetManager:
                     # внутри измерения нельзя дополнять нулями перед БПФ.
                     cache.check_sample_step(file_data)
                     missing_ch = np.asarray(analog.null_count().row(0)) == analog.height
+                    if missing_ch.all():
+                        raise ValueError(f"{fname}: no measured analog channels")
                     raw_values[:, missing_ch] = 0
                     if not np.isfinite(raw_values).all():
                         raise ValueError(

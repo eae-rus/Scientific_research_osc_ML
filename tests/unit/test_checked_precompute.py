@@ -602,3 +602,88 @@ def test_formula_revision_invalidates_position_cache(
     with pytest.raises(ValueError, match="incompatible"):
         run.load(cache)
     assert (cache / "features.parquet").read_bytes() == original
+
+
+def test_diff_current_with_only_keys(tmp_path: Path) -> None:
+    run = example(tmp_path, ("BB",))
+    name = "H0_Diff current"
+    run = replace(
+        run, groups={name: next(iter(run.groups.values()))}, required_labels=("ML_1_1",)
+    )
+    data = pl.read_csv(run.source)
+    pl.DataFrame(
+        {
+            "file_name": [name] * 641,
+            "sample": range(641),
+            **{
+                key: [None] * 641
+                for key in data.columns
+                if key not in ("sample", "file_name")
+            },
+        }
+    ).write_csv(run.source)
+    (report,) = run.inspect()
+    assert report.samples == 641 and report.missing_labels == {"ML_1_1": 641}
+    assert "Diff current" in report.error
+    with pytest.raises(ValueError, match="Diff current"):
+        run.build(tmp_path / "empty")
+    assert not (tmp_path / "empty").exists()
+
+
+@pytest.mark.parametrize("length", [32, 40])
+def test_weak_ua_before_strong_continuation(tmp_path: Path, length: int) -> None:
+    run = example(tmp_path, ("CL",))
+    data = pl.read_csv(run.source)
+    n = np.arange(160)
+    wave = np.sin(n * np.pi / 16)
+    full = pl.concat([data] * 4).with_columns(
+        pl.Series("sample", n),
+        pl.Series("UA CL", 150 * wave * np.where(n < 40, 1e-5, 1.0)),
+        pl.Series("IA", 20 * np.cos(n * np.pi / 16)),
+        pl.Series("IN", 5 * wave),
+        pl.Series("UN CL", 150 * wave),
+    )
+    full.head(length).write_csv(run.source)
+    prefix = run.build(tmp_path / "prefix")
+    full.write_csv(run.source)
+    complete = run.build(tmp_path / "complete")
+    assert prefix["UA_mag"][31] < 1e-4 < complete["UA_mag"][-1]
+    assert prefix["IN_mag"][31] > 0 and prefix["UN_mag"][31] > 0
+    assert prefix["IA_angle"][31] == 0
+    from polars.testing import assert_frame_equal
+
+    # Same Float32 tolerance as the comparison on the five normalized CL windows.
+    assert_frame_equal(
+        prefix, complete.head(length), check_exact=False, rel_tol=3e-6, abs_tol=1e-6
+    )
+
+
+@pytest.mark.parametrize("harmonics", [1, 3, 9])
+def test_repeated_q_against_first_harmonic(tmp_path: Path, harmonics: int) -> None:
+    run = replace(example(tmp_path, ("BB",)), num_harmonics=harmonics)
+    n = np.arange(40)
+    phi = n * 2 * np.pi / 32
+    # IA and UA after normalization, with voltage leading current by pi/3.
+    pl.read_csv(run.source).with_columns(
+        pl.Series("IA", 20 * np.cos(phi)),
+        pl.Series("UA BB", 300 * np.cos(phi + np.pi / 3)),
+    ).write_csv(run.source)
+
+    def q(folder: str) -> np.ndarray:
+        result = run.build(tmp_path / folder)
+        return result.filter(pl.col("fft_ready"))["Q_IA"].to_numpy()
+
+    first = q("first")
+    assert len(first) == 9
+    kernel = 2 / 32 * np.hanning(32) * np.exp(-1j * phi[:32])
+    expected = []
+    for start in range(9):
+        window = phi[start : start + 32]
+        current = kernel @ np.cos(window)
+        voltage = kernel @ np.cos(window + np.pi / 3)
+        expected.append((voltage * current.conjugate()).imag)
+    # Unit amplitude. Allow Float32 rounding of the inputs, phasors and complex product.
+    for values in (first, q("second")):
+        np.testing.assert_allclose(
+            values, expected, atol=4 * np.finfo(np.float32).eps, rtol=0
+        )
