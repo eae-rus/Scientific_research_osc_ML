@@ -211,3 +211,47 @@ def test_split_audit_is_per_fold_and_preserves_unknowns():
             "versions": {},
             "unknown": [],
         }
+
+
+def test_legacy_label_sets_and_bus_isolation(tmp_path: Path) -> None:
+    buses = ["0", "1", "2", "12"]
+    analog = {f"Bus {b}": {"I": [f"I | Bus-{b} | phase: A"]} for b in buses}
+    digital = {f"Bus {b}": {"PDR": [f"PDR | Bus-{b} | phase: PS"]} for b in buses}
+    parser = ComtradeParser(
+        tmp_path, uses_buses=buses, analog_names=analog, discrete_names=digital
+    )
+    old = [
+        "1 1_1 1_1_1 1_2",
+        "2 2_1 2_1_1 2_1_2 2_1_3 2_2 2_3 2_3_1 2_4 2_4_1 2_4_2",
+        "3 3_1 3_2 3_3",
+    ]
+    raw = {"Time": [0, 1]}
+    for bus in buses:
+        for mask in range(8):
+            options = [bool(mask & 1 << i) for i in range(3)]
+            assert parser.get_ml_signals(bus, *options) == {
+                f"MLsignal_{bus}_{suffix}"
+                for enabled, group in zip(options, old, strict=True)
+                if enabled
+                for suffix in group.split()
+            }
+        raw[f"I | Bus-{bus} | phase: A"] = [int(bus), 0]
+        raw[f"MLsignal_{bus}_2_1"] = [int(bus == "12"), int(bus == "2")]
+        raw[f"PDR | Bus-{bus} | phase: PS"] = [int(bus == "1"), int(bus == "0")]
+    data = pl.DataFrame(raw)
+    sections = parser.split_buses(data, "001.cfg")
+    spef = parser._process_signals_for_SPEF(sections)
+    pdr = parser.split_buses_for_PDR(data, "001.cfg")
+    assert set(spef.columns) == {"file_name", "IA", "ML_2_1"}
+    assert set(pdr.columns) == {"file_name", "IA", "rPDR PS"}
+    for bus in buses:
+        key = pl.col("file_name") == f"001_Bus {bus}"
+        assert spef.filter(key)["ML_2_1"].to_list() == raw[f"MLsignal_{bus}_2_1"]
+        assert (
+            pdr.filter(key)["rPDR PS"].to_list() == raw[f"PDR | Bus-{bus} | phase: PS"]
+        )
+        assert (
+            spef.filter(key)["IA"].to_list()
+            == pdr.filter(key)["IA"].to_list()
+            == [int(bus), 0]
+        )

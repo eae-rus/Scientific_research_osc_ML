@@ -2,6 +2,7 @@
 
 import csv
 import json
+from collections.abc import Iterable, Iterator, Mapping
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -145,8 +146,12 @@ def _projected_rows(item, original):
     return rows
 
 
-def _layout(records, exclusions):
+def _layout(
+    records: list[dict], exclusions: Mapping | None, *, digital_only: bool = False
+) -> tuple[list[str], list[dict], dict, dict]:
     """Plan the ordered union of columns and the complete ledger before opening DAT."""
+    if type(digital_only) is not bool:
+        raise ValueError("expected boolean digital_only")
     exclusions = dict(exclusions or {})
     if not records:
         raise ValueError("expected records")
@@ -191,6 +196,11 @@ def _layout(records, exclusions):
                 if projection and row["position"] is None
                 else exclusions.pop(key, "")
             )
+            if digital_only:
+                if row["kind"] == "A":
+                    reason = reason or "digital only"
+                else:
+                    column = f"D__{pos}"
             ledger.append(
                 dict(
                     row,
@@ -232,13 +242,43 @@ def _read_record(item, originals):
     )
 
 
-def export_csv(records, destination, *, exclusions=None):
+def _read_batch(
+    records: list[dict], originals: dict, ledger: list[dict], digital_only: bool
+) -> Iterator[tuple[str, _Decoded]]:
+    """Attach the checked normal state without re-reading CFG or changing input rows."""
+    digital = {}
+    if digital_only:
+        digital = {(r["version"], r["position"]): r for r in ledger if r["kind"] == "D"}
+    for item in records:
+        version = item["version"]
+        decoded = _read_record(item, originals)
+        if digital_only:
+            cfg = decoded.cfg
+            for pos in range(1, cfg.digital + 1):
+                entry = digital[version, pos]
+                state = cfg.lines[1 + cfg.analog + pos].rstrip("\r\n").split(",")[-1]
+                if entry.get("y", state) != state:
+                    raise ValueError(f"normal state mismatch for {version} D{pos}")
+                entry["y"] = state
+        yield version, decoded
+        del decoded
+
+
+def export_csv(
+    records: Iterable[dict],
+    destination: str | Path,
+    *,
+    exclusions: Mapping | None = None,
+    digital_only: bool = False,
+) -> list[dict]:
     """Write samples plus an inclusion ledger. Exclusions map physical keys to reasons."""
     destination = Path(destination)
     records = list(records)
     if destination.exists() or destination.is_symlink():
         raise ValueError("expected a new destination")
-    header, ledger, selected, originals = _layout(records, exclusions)
+    header, ledger, selected, originals = _layout(
+        records, exclusions, digital_only=digital_only
+    )
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination.parent) as tmp:
         folder = Path(tmp) / "csv"
@@ -247,9 +287,11 @@ def export_csv(records, destination, *, exclusions=None):
             writer = csv.writer(out)
             writer.writerow(header)
             signal_names = header[2:]
-            for item in records:
-                rec = _read_record(item, originals).record
-                version = item["version"]
+            for version, decoded in _read_batch(
+                records, originals, ledger, digital_only
+            ):
+                rec = decoded.record
+                del decoded
                 arrays = {}
                 for name, (kind, pos) in selected[version].items():
                     arrays[name] = (rec.analog if kind == "A" else rec.status)[pos - 1]

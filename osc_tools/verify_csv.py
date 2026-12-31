@@ -4,6 +4,7 @@ import argparse
 import csv
 import json
 from collections import Counter
+from collections.abc import Iterable, Mapping
 from itertools import zip_longest
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
@@ -78,14 +79,22 @@ def _check_ledger(path, expected):
             raise ValueError("extra positions")
 
 
-def verify_csv(records, folder, *, exclusions=None, clocks=False):
+def verify_csv(
+    records: Iterable[dict],
+    folder: str | Path,
+    *,
+    exclusions: Mapping | None = None,
+    clocks: bool = False,
+    digital_only: bool = False,
+) -> dict:
     """Compare every exported field to the reader, without loading the CSV into memory."""
-    from .io.position_csv import _layout, _read_record
+    from .io.position_csv import _layout, _read_batch
 
     records = list(records)
     folder = Path(folder)
-    header, ledger, _, originals = _layout(records, exclusions)
-    _check_ledger(folder / "positions.jsonl", ledger)
+    header, ledger, _, originals = _layout(
+        records, exclusions, digital_only=digital_only
+    )
     by_version = {item["version"]: {} for item in records}
     for entry in ledger:
         if entry["included"]:
@@ -96,9 +105,7 @@ def verify_csv(records, folder, *, exclusions=None, clocks=False):
         reader = csv.reader(stream, strict=True)
         if next(reader, None) != header:
             raise ValueError("CSV header mismatch")
-        for item in records:
-            version = item["version"]
-            decoded = _read_record(item, originals)
+        for version, decoded in _read_batch(records, originals, ledger, digital_only):
             record = decoded.record
             if clocks:
                 timing[version] = _timing(decoded)
@@ -133,6 +140,7 @@ def verify_csv(records, folder, *, exclusions=None, clocks=False):
             values += record.total_samples * len(columns)
         if next(reader, None) is not None:
             raise ValueError("extra CSV rows")
+    _check_ledger(folder / "positions.jsonl", ledger)
     return {
         **({"clocks": timing} if clocks else {}),
         "versions": len(records),
@@ -227,12 +235,15 @@ def compare_projection(original, projected):
     }
 
 
-def verify_batch(folder, *, clocks=False):
+def verify_batch(folder: str | Path, *, clocks: bool = False) -> dict:
     """Use only files inside this batch. Recorded absolute paths may refer to another PC."""
     from .io.inventory import _group
 
     folder = Path(folder).resolve(strict=True)
     inventory = json.loads((folder / "inventory.json").read_text(encoding="utf8"))
+    profile = inventory.get("csv_profile", "wide")
+    if profile not in ("wide", "digital"):
+        raise ValueError("unknown CSV profile")
     records = inventory["records"]
     outputs = {}
     for index, item in enumerate(records, 1):
@@ -291,14 +302,19 @@ def verify_batch(folder, *, clocks=False):
     if linked != set(outputs):
         raise ValueError("unlinked batch record")
     return {
-        **verify_csv(records, folder / "wide", clocks=clocks),
+        **verify_csv(
+            records, folder / profile, clocks=clocks, digital_only=profile == "digital"
+        ),
+        **({"csv_profile": profile} if profile == "digital" else {}),
         "occurrences": dict(statuses),
     }
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("batch", type=Path, help="002 folder produced with --wide")
+    parser.add_argument(
+        "batch", type=Path, help="002 folder produced with --wide or --digital-only"
+    )
     parser.add_argument(
         "--clocks",
         action="store_true",

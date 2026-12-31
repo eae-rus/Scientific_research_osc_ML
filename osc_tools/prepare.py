@@ -5,13 +5,17 @@ import json
 from pathlib import Path
 
 
-def main(argv=None):
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path, help="folder of full original pairs")
     parser.add_argument(
         "--output", type=Path, help="new folder, omit for read-only preview"
     )
-    parser.add_argument(
+    csv_mode = parser.add_mutually_exclusive_group()
+    csv_mode.add_argument(
+        "--digital-only", action="store_true", help="export physical D positions only"
+    )
+    csv_mode.add_argument(
         "--wide", action="store_true", help="include samples and the position ledger"
     )
     parser.add_argument("--analog", type=Path, help="analog dictionary CSV")
@@ -27,6 +31,8 @@ def main(argv=None):
     parser.add_argument("--allow-cp1251", action="store_true")
     parser.add_argument("--supply", help="source label, independent of version")
     args = parser.parse_args(argv)
+    if args.digital_only and not args.output:
+        parser.error("--digital-only requires --output")
     if args.wide and not args.output:
         parser.error("--wide requires --output")
     if args.decisions and not args.response:
@@ -52,6 +58,7 @@ def main(argv=None):
             profile=rule,
             destination=args.output,
             wide=args.wide,
+            digital_only=args.digital_only,
             allow_cp1251=args.allow_cp1251,
             supply=args.supply,
         )

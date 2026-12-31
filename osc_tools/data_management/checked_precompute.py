@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import csv
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -22,6 +22,7 @@ from osc_tools.ml.labels import add_base_labels, clean_labels, get_ml_columns
 
 from .feature_cache import checked_frame, digest
 from .source_splits import identity
+from .split_audit import classify_label
 
 
 @dataclass(frozen=True)
@@ -55,7 +56,7 @@ class GroupPlan:
                 "__order",
                 "fft_ready",
                 "voltage_source",
-            } or column.startswith(("ML_", "Target_", "source__")):
+            } or column.startswith(("ML_", "Target_", "source__", "D__")):
                 raise ValueError(f"reserved column {column} at {role}")
 
     @classmethod
@@ -121,6 +122,9 @@ class InputReport:
     coverage: dict[str, VoltageCoverage]
     selected: str | None
     error: str | None
+    # Per input field, before any historical zero filling.
+    missing_labels: dict[str, int] = field(default_factory=dict)
+    invalid_labels: dict[str, int] = field(default_factory=dict)
 
 
 def _coverage(
@@ -178,8 +182,17 @@ class CheckedPrecompute:
     allowed: tuple[str, ...]
     num_harmonics: int = 9
     phase_polar_h1_angle_only: bool = False
+    required_labels: tuple[str, ...] | None = None
 
     def _validate_options(self) -> None:
+        fields = self.required_labels
+        if fields is not None and (
+            not isinstance(fields, tuple)
+            or not fields
+            or any(not isinstance(c, str) or not c.startswith("ML_") for c in fields)
+            or len(set(fields)) != len(fields)
+        ):
+            raise ValueError("expected a nonempty tuple of unique ML_ fields")
         if self.split not in ("train", "validation", "test"):
             raise ValueError("invalid split")
         if (
@@ -198,6 +211,11 @@ class CheckedPrecompute:
             plan.validate()
         return {
             "schema": 2,
+            **(
+                {"required_labels": sorted(self.required_labels)}
+                if self.required_labels
+                else {}
+            ),
             "split": self.split,
             "source": digest(self.source),
             "nominals": digest(self.nominals),
@@ -283,16 +301,26 @@ class CheckedPrecompute:
                 )
         return raw
 
-    def _read_source(self) -> pl.DataFrame:
+    def _read_source(self, *, inspect: bool = False) -> pl.DataFrame:
         with self.source.open(encoding="utf-8-sig", newline="") as stream:
             header = next(csv.reader(stream, strict=True), [])
         if len(header) != len(set(header)) or not {"file_name", "sample"} <= set(
             header
         ):
             raise ValueError("missing keys or duplicate CSV header")
+        schema = {"file_name": pl.String, "sample": pl.Int64}
+        if inspect or self.required_labels:
+            labels = [c for c in header if c.startswith("ML_")]
+            if self.required_labels and set(labels) != set(self.required_labels):
+                missing = sorted(set(self.required_labels) - set(labels))
+                extra = sorted(set(labels) - set(self.required_labels))
+                raise ValueError(
+                    f"ML header mismatch: missing={missing}, extra={extra}"
+                )
+            schema.update(dict.fromkeys(labels, pl.String))
         data = pl.read_csv(
             self.source,
-            schema_overrides={"file_name": pl.String, "sample": pl.Int64},
+            schema_overrides=schema,
             infer_schema_length=None,
         )
         if (
@@ -308,9 +336,14 @@ class CheckedPrecompute:
     def _groups(
         self,
         data: pl.DataFrame,
+        *,
+        inspect: bool = False,
     ) -> Iterator[tuple[InputReport, pl.DataFrame, np.ndarray | None]]:
         table = LegacyNominals(self.nominals)
         remaining = set(self.groups)
+        labels = get_ml_columns(data) if inspect or self.required_labels else []
+        if labels:
+            data = data.with_columns(classify_label(data[c]).alias(c) for c in labels)
         for group in data.with_row_index("__order").partition_by(
             "file_name", maintain_order=True
         ):
@@ -319,6 +352,12 @@ class CheckedPrecompute:
             plan = self.groups.get(name)
             coverage = {}
             voltage = None
+            missing = {}
+            invalid = {}
+            for column in labels:
+                classified = group[column]
+                missing[column] = int((classified == -1).sum())
+                invalid[column] = int((classified == -2).sum())
             try:
                 if plan is not None:
                     plan.validate()
@@ -331,16 +370,30 @@ class CheckedPrecompute:
                         "Diff current has no approved eight-channel mapping"
                     )
                 voltage = _choose_voltage(coverage, plan)
+                if self.required_labels and (
+                    any(missing.values()) or any(invalid.values())
+                ):
+                    raise ValueError("missing or invalid ML values")
                 values = self._normalize(group, name, table, voltage, h, bus)
             except (ValueError, pl.exceptions.InvalidOperationError) as exc:
                 yield (
-                    InputReport(name, group.height, coverage, voltage, str(exc)),
+                    InputReport(
+                        name,
+                        group.height,
+                        coverage,
+                        voltage,
+                        str(exc),
+                        missing,
+                        invalid,
+                    ),
                     group,
                     None,
                 )
             else:
                 yield (
-                    InputReport(name, group.height, coverage, voltage, None),
+                    InputReport(
+                        name, group.height, coverage, voltage, None, missing, invalid
+                    ),
                     group,
                     values,
                 )
@@ -354,7 +407,12 @@ class CheckedPrecompute:
     def inspect(self) -> list[InputReport]:
         """Audit all input groups, including failed ones. No FFT, cache or file writes."""
         self._validate_options()
-        return [report for report, _, _ in self._groups(self._read_source())]
+        return [
+            report
+            for report, _, _ in self._groups(
+                self._read_source(inspect=True), inspect=True
+            )
+        ]
 
     def _calculate(self) -> pl.DataFrame:
         data = self._read_source()
@@ -373,8 +431,10 @@ class CheckedPrecompute:
                 ready.append(np.arange(group.height) >= FFT_WINDOW - 1)
                 # Все восемь позиций проверены. Измеренный ноль не маскируется.
                 labels = group.select("file_name", "sample", *ml_cols)
+                if not self.required_labels:
+                    labels = clean_labels(labels)
                 yield (
-                    add_base_labels(clean_labels(labels)),
+                    add_base_labels(labels),
                     values,
                     np.zeros(8, dtype=bool),
                 )

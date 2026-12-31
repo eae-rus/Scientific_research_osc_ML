@@ -305,25 +305,15 @@ class ComtradeParser():
             return None
         
     # TODO: подумать об унификации данной вещи, пока это локальная реализация
-    def _process_signals_for_SPEF(self, buses_df, is_print_error = False):
-        """Обработка аналоговых сигналов: выбор шинных сборок или кабельных линий, расчет Ib."""
-        file_name = {"file_name"}
-        u_bb_names = {"UA BB", "UB BB", "UC BB", "UN BB"}
-        u_cl_names = {"UA CL", "UB CL", "UC CL", "UN CL"}
-        i_names = {"IA", "IB", "IC", "IN"}
-        ml_names = set(self.get_short_names_ml_signals()[0])
-        
-        #ml_names = {col for col in self.get_short_names_ml_signals()[0]}
-        
-        # Объединяем имена столбцов в единое множество
-        all_signals = file_name | u_bb_names | u_cl_names | i_names | ml_names
+    def _process_signals_for_SPEF(
+        self, buses_df: pl.DataFrame, is_print_error: bool = False
+    ) -> pl.DataFrame:
+        """Сохранить исторический набор SPEF в порядке столбцов входной таблицы."""
+        signals = {"file_name", *self.ml_all}
+        for phase in "ABCN":
+            signals.update((f"I{phase}", f"U{phase} BB", f"U{phase} CL"))
+        return buses_df.select([col for col in buses_df.columns if col in signals])
 
-        # Фильтруем столбцы, которые действительно присутствуют в DataFrame
-        available_signals = [col for col in buses_df.columns if col in all_signals]
-
-        # Возвращаем набор данных, состоящий только из необходимых столбцов
-        return buses_df.select(available_signals)
-        
     def create_one_df(self, file_path, file_name) -> pl.DataFrame:
         """
         Функция преобразования одного файла Comtrade в pd.DataFrame().
@@ -519,63 +509,26 @@ class ComtradeParser():
         if unknown_columns:
             pass  # Молча пропускаем неизвестные столбцы (например, 'Time' при построении графиков)
 
-    def get_ml_signals(self, i_bus, use_operational_switching=True, use_abnormal_event=True, use_emergency_event=True):
-        """
-        Эта функция возвращает набор сигналов ML для данной шины.
-
-        Аргументы:
-            i_bus (str): номер шины.
-            use_operational_switching (bool): включать сигналы оперативного переключения.
-            use_abnormal_event (bool): включать сигналы анормальных событий.
-            use_emergency_even (bool): включать сигналы аварийных событий.
-
-        Возвращает:
-            set: набор сигналов ML для данной шины.
-        """
+    def get_ml_signals(
+        self,
+        i_bus: str | int,
+        use_operational_switching: bool = True,
+        use_abnormal_event: bool = True,
+        use_emergency_event: bool = True,
+    ) -> set[str]:
+        """Развернуть короткие имена из общего перечня для одной конкретной шины."""
         # FIXME: переписать так, чтобы он записывался в самом начале и считался 1 раз, а не при каждом запросе
-        ml_signals = set()
-
-        ml_operational_switching = {
-            #--- Рабочие переключения ---
-            f'MLsignal_{i_bus}_1',      # Рабочее переключение, без уточнения
-            f'MLsignal_{i_bus}_1_1',    # Оперативное включение, без уточнения
-            f'MLsignal_{i_bus}_1_1_1',  # Пуск двигателя, пуск двигателя
-            f'MLsignal_{i_bus}_1_2',    # Оперативное отключение, без уточнения
+        categories = (
+            (use_operational_switching, self.ml_opr_swch),
+            (use_abnormal_event, self.ml_abnorm_evnt),
+            (use_emergency_event, self.ml_emerg_evnt),
+        )
+        return {
+            f"MLsignal_{i_bus}_{name.removeprefix('ML_')}"
+            for enabled, names in categories if enabled
+            for name in names
         }
 
-        ml_abnormal_event = {
-            # --- Анормальные события
-            f'MLsignal_{i_bus}_2',      # Аномалия, без уточнения
-            f'MLsignal_{i_bus}_2_1',    # Однофазное замыкание на землю, без уточнения
-            f'MLsignal_{i_bus}_2_1_1',  # Устойчивое однофазное замыкание на землю
-            f'MLsignal_{i_bus}_2_1_2',  # Устойчивое затухающее однофазное замыкание на землю с редкими пробоями
-            f'MLsignal_{i_bus}_2_1_3',  # Дуговое прерывистое однофазное замыкание на землю
-            f'MLsignal_{i_bus}_2_2',    # Затухающие колебания от аварийных процессов
-            f'MLsignal_{i_bus}_2_3',    # Просадка напряжения
-            f'MLsignal_{i_bus}_2_3_1',  # Просадка напряжения при пуске двигателя
-            f'MLsignal_{i_bus}_2_4',    # Колебания тока, без уточнения
-            f'MLsignal_{i_bus}_2_4_1',  # Колебания тока при пуске двигателя
-            f'MLsignal_{i_bus}_2_4_2',  # Колебания тока от частотно-регулируемых двигателей
-        }
-
-        ml_emergency_event = {
-            # --- Аварийные события ----
-            f'MLsignal_{i_bus}_3',      # Аварийные события, без уточнения
-            f'MLsignal_{i_bus}_3_1',    # Авария из-за неправильной работы устройства, без уточнения
-            f'MLsignal_{i_bus}_3_2',    # Неисправность терминала
-            f'MLsignal_{i_bus}_3_3'     # Двухфазное замыкание на землю
-        }
-            
-        ml_signals = set()
-        if use_operational_switching:
-            ml_signals.update(ml_operational_switching)
-        if use_abnormal_event:
-            ml_signals.update(ml_abnormal_event)
-        if use_emergency_event:
-            ml_signals.update(ml_emergency_event)
-
-        return ml_signals
-    
     def get_PDR_signals(self, i_bus):
         """
         Эта функция возвращает набор сигналов ML для данной шины.

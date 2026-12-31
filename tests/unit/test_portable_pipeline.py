@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
@@ -275,3 +276,36 @@ def test_same_dat_different_cfg_and_time_report(package):
     assert set(report["clocks"]) == {r["version"] for r in records}
     for timing in report["clocks"].values():
         assert timing["max_reader_error_us"] == pytest.approx(2200, abs=0.001)
+
+
+def test_digital_batch_is_portable(package: Path) -> None:
+    args = ["sample", "--digital", "digital.csv", "--digital-only"]
+    cli(package, *args, expected=2)
+    cli(package, *args, "--wide", "--output", "bad", expected=2)
+    assert not (package / "bad").exists()
+    with pytest.raises(ValueError, match="one CSV profile"):
+        run_002(
+            package / "sample",
+            ({}, {}),
+            destination=package / "bad",
+            wide=True,
+            digital_only=True,
+        )
+    batch = json.loads(cli(package, *args, "--output", "batch"))
+    assert batch["csv_profile"] == "digital"
+    moved = (package / "batch").rename(package / "copy")
+    assert not (moved / "wide").exists()
+    with (moved / "digital/samples.csv").open(encoding="utf8") as stream:
+        rows = csv.DictReader(stream)
+        assert rows.fieldnames == ["version", "Time", "D__1"]
+        assert [row["D__1"] for row in rows] == ["0", "1"]
+    report = verify_batch(moved, clocks=True)
+    assert (
+        report["values"] == 2
+        and report["excluded"] == 1
+        and report["csv_profile"] == "digital"
+    )
+    batch["csv_profile"] = "../another"
+    (moved / "inventory.json").write_text(json.dumps(batch), encoding="utf8")
+    with pytest.raises(ValueError, match="unknown CSV profile"):
+        verify_batch(moved)

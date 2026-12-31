@@ -13,16 +13,21 @@ from .name_stage import apply_batch, preview_bytes
 
 
 def run_002(
-    source,
-    codes,
+    source: str | Path,
+    codes: tuple[dict, dict] | tuple[dict, dict, bool],
     *,
-    destination=None,
-    allow_cp1251=False,
-    supply=None,
-    profile=None,
-    wide=False,
-):
+    destination: str | Path | None = None,
+    allow_cp1251: bool = False,
+    supply: str | None = None,
+    profile: str | None = None,
+    wide: bool = False,
+    digital_only: bool = False,
+) -> dict:
     """Without destination, perform the same validation without creating any files."""
+    if type(digital_only) is not bool or (digital_only and wide):
+        raise ValueError("choose one CSV profile")
+    if digital_only and destination is None:
+        raise ValueError("digital CSV requires a destination")
     if wide and destination is None:
         raise ValueError("wide CSV requires a destination")
     root = system_path(source).resolve(strict=True)
@@ -103,12 +108,16 @@ def run_002(
     with TemporaryDirectory(dir=target.parent) as temp:
         folder = Path(temp) / "review"
         outputs = apply_batch(plans, folder / "named")
-        if wide and records:
+        if (wide or digital_only) and records:
             staged = [
                 dict(record, output=str(output))
                 for record, output in zip(records.values(), outputs, strict=True)
             ]
-            export_csv(staged, folder / "wide")
+            if digital_only:
+                result["csv_profile"] = "digital"
+                export_csv(staged, folder / "digital", digital_only=True)
+            else:
+                export_csv(staged, folder / "wide")
         for record, output in zip(records.values(), outputs, strict=True):
             record["output"] = str(target / output.relative_to(folder))
         for row in decisions:

@@ -319,7 +319,7 @@ def test_first_complete_fft_window_and_bus(tmp_path: Path, bus: int) -> None:
 
 
 @pytest.mark.parametrize(
-    "column", ["sample", "__order", "ML_1_1", "Target_ML_1", "Target_Normal"]
+    "column", ["sample", "__order", "D__1", "ML_1_1", "Target_ML_1", "Target_Normal"]
 )
 def test_labels_and_keys_cannot_be_signals(tmp_path: Path, column: str) -> None:
     run = example(tmp_path, ("BB",))
@@ -484,3 +484,54 @@ def test_late_cl_and_full_inventory(tmp_path: Path) -> None:
     }
     assert "Diff current" in report[-1].error
     assert len(list(tmp_path.iterdir())) == 2
+
+
+def test_strict_labels_separate_missing_invalid_and_zero(tmp_path: Path) -> None:
+    run = example(tmp_path)
+    data = pl.read_csv(run.source)
+    fields = ("ML_1_1", "ML_3")
+    strict = replace(run, required_labels=fields)
+    values = [None, "null", "NaN", "bad", "0", "0.5", "1", "2", " 1.0 ", "NA"]
+    data.with_columns(
+        pl.Series("ML_3", values + ["0"] * (data.height - len(values)))
+    ).write_csv(run.source)
+    for source in (run, strict):
+        a, b = source.inspect()
+        assert a.missing_labels == {"ML_1_1": 0, "ML_3": 2}
+        assert b.missing_labels == {"ML_1_1": 0, "ML_3": 2}
+        assert a.invalid_labels["ML_3"] == 0 and b.invalid_labels["ML_3"] == 3
+        if source is strict:
+            assert a.error == b.error == "missing or invalid ML values"
+        else:
+            assert a.error is b.error is None
+    folder = tmp_path / "strict"
+    with pytest.raises(ValueError, match="invalid ML"):
+        strict.build(folder)
+    assert not folder.exists()
+    data.with_columns(pl.Series("ML_3", ["0", " 1.0 "] * 40)).write_csv(run.source)
+    result = strict.build(folder)
+    assert result["source__ML_3"][1] == " 1.0 "
+    assert result["ML_3"].to_list() == [0, 1] * 40
+    assert result["Target_Normal"][:4].to_list() == [1, 0, 0, 0]
+    assert replace(strict, required_labels=fields[::-1]).load(folder).equals(result)
+    with pytest.raises(ValueError, match="incompatible"):
+        run.load(folder)
+
+
+def test_strict_label_header_and_cache(tmp_path: Path) -> None:
+    run = example(tmp_path)
+    strict = replace(run, required_labels=("ML_1_1",))
+    folder = tmp_path / "legacy"
+    run.build(folder)
+    with pytest.raises(ValueError, match="incompatible"):
+        strict.build(folder)
+    for bad in [(), ("ML_1", "ML_1"), ("TRIP",), "ML_1"]:
+        with pytest.raises(ValueError, match="unique ML_"):
+            replace(run, required_labels=bad).inspect()
+    data = pl.read_csv(run.source).drop("ML_1_1")
+    data.write_csv(run.source)
+    with pytest.raises(ValueError, match="missing=.*ML_1_1"):
+        strict.inspect()
+    data.with_columns(pl.lit(0).alias("ML_2")).write_csv(run.source)
+    with pytest.raises(ValueError, match="extra=.*ML_2"):
+        strict.build(tmp_path / "new")

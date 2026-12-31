@@ -156,6 +156,21 @@ def audit_release(
     return result
 
 
+def classify_label(values: pl.Series) -> pl.Series:
+    # Служебные пропуски при чтении DatasetManager не означают отрицательную метку.
+    stripped = values.str.strip_chars()
+    missing = values.is_null() | stripped.str.to_lowercase().is_in(
+        ["", "na", "nan", "null"]
+    )
+    numbers = stripped.cast(pl.Float64, strict=False)
+    valid = numbers.is_in([0.0, 1.0]).fill_null(False)
+    return (
+        numbers.cast(pl.Int8, strict=False)
+        .zip_with(valid, pl.Series([-2], dtype=pl.Int8))
+        .set(missing, -1)
+    )
+
+
 def compare_labels(before: Path, after: Path) -> dict:
     """Compare binary ML columns only on one-to-one CSV keys. Never impute labels.
 
@@ -176,25 +191,11 @@ def compare_labels(before: Path, after: Path) -> dict:
 
     pairs = unique_rows(left, "a").join(unique_rows(right, "b"), on=_KEYS, how="inner")
 
-    def classify(values: pl.Series) -> pl.Series:
-        # Служебные пропуски при чтении DatasetManager не означают отрицательную метку.
-        stripped = values.str.strip_chars()
-        missing = values.is_null() | stripped.str.to_lowercase().is_in(
-            ["", "na", "nan", "null"]
-        )
-        numbers = stripped.cast(pl.Float64, strict=False)
-        valid = numbers.is_in([0.0, 1.0]).fill_null(False)
-        return (
-            numbers.cast(pl.Int8, strict=False)
-            .zip_with(valid, pl.Series([-2], dtype=pl.Int8))
-            .set(missing, -1)
-        )
-
     counts = {}
     for column in common:
         a = left[column].gather(pairs["a"])
         b = right[column].gather(pairs["b"])
-        x, y = classify(a), classify(b)
+        x, y = classify_label(a), classify_label(b)
         counts[column] = {
             "text_changed": int((~a.eq_missing(b)).sum()),
             "binary_changed": int(((x >= 0) & (y >= 0) & (x != y)).sum()),
