@@ -293,6 +293,14 @@ def test_screen_preserves_both_calibrations_and_missing_values():
     ]
     stacked = tuple(np.stack(column) for column in zip(*features))
     assert screen_samples(native, stacked).tolist() == [True, True, False, False]
+    # A missing value after the first sample must also keep per-channel tolerances.
+    native.analog = [values, values.copy()]
+    native.cfg.analog_channels = [meta, meta]
+    second = sample_positions(len(values))[1]
+    native.analog[1][second] = np.nan
+    paired = tuple(np.repeat(field, 2, axis=-1) for field in stacked)
+    paired[0][0, 1, 1] = np.nan
+    assert screen_samples(native, paired).tolist() == [True, False, False, False]
     assert sample_positions(2).tolist() == [0, 1]
     assert len(set(sample_positions(35))) == 17
 

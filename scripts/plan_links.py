@@ -519,19 +519,21 @@ def screen_samples(native, features):
     steps = np.abs(nf * [m.a for m in meta]) + np.abs(ratio * step)
 
     def close(a, b, bound):
-        return np.isclose(a, b, atol=bound[:, None, :], rtol=3e-6, equal_nan=True).all(
-            axis=(1, 2)
-        )
+        # NumPy 1.26 flattens finite operands but not array atol when NaNs occur.
+        # Keep the candidate and channel axes aligned, including broadcast inputs.
+        with np.errstate(invalid="ignore"):
+            within = np.abs(a - b) <= bound + 3e-6 * np.abs(b)
+        return (within & np.isfinite(b)) | (a == b) | (np.isnan(a) & np.isnan(b))
 
     # A failure at the first sample rules out that profile for the entire trace.
-    first = np.isclose(
-        v[0].astype(float) * factor, x[:, 0], atol=tol, rtol=3e-6, equal_nan=True
-    ).all(axis=1)
-    other = np.isclose(
-        x[:, 0] * ratio, v[0] * nf, atol=steps + 1e-6, rtol=3e-6, equal_nan=True
-    ).all(axis=1)
-    first[first] = close(v.astype(float) * factor[first, None, :], x[first], tol[first])
-    other[other] = close(x[other] * ratio[other, None, :], v * nf, steps[other] + 1e-6)
+    first = close(v[0].astype(float) * factor, x[:, 0], tol).all(axis=1)
+    other = close(x[:, 0] * ratio, v[0] * nf, steps + 1e-6).all(axis=1)
+    first[first] = close(
+        v.astype(float) * factor[first, None, :], x[first], tol[first, None, :]
+    ).all(axis=(1, 2))
+    other[other] = close(
+        x[other] * ratio[other, None, :], v * nf, steps[other, None, :] + 1e-6
+    ).all(axis=(1, 2))
     return first | other
 
 
