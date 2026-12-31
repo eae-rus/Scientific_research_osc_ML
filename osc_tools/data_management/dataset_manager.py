@@ -2,7 +2,7 @@
 DatasetManager - Модуль для управления датасетами.
 
 Функционал:
-1. Разделение исходного датасета на train.csv и test.csv (80/20 по файлам)
+1. Разделение исходного датасета на train.csv и test.csv (80/20 по группам записей)
 2. Создание предрассчитанного CSV для тестовой выборки с:
    - 8 аналоговыми сигналами (IA, IB, IC, IN, UA, UB, UC, UN)
    - Расчётными признаками (FFT начиная с точки 32)
@@ -16,6 +16,8 @@ DatasetManager - Модуль для управления датасетами.
     dm.create_precomputed_test_csv()  # Создаёт test_precomputed.csv
 """
 
+import csv
+
 import polars as pl
 import numpy as np
 from pathlib import Path
@@ -23,6 +25,7 @@ from typing import List, Optional, Dict, Tuple
 from collections.abc import Iterator, Callable
 from contextlib import contextmanager
 from . import feature_cache as cache
+from .source_splits import SplitLinks, identity
 from osc_tools.io.sample_table import check_sample_step, numeric_samples
 from tqdm import tqdm
 
@@ -88,20 +91,65 @@ class DatasetManager:
                 return p
         return candidates[0]  # Вернём первый вариант даже если не найден
     
+    @staticmethod
+    def _split_header(path: Path) -> list[str]:
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            header = next(csv.reader(stream, strict=True), [])
+        if header.count("file_name") != 1 or header.count("sample") > 1:
+            raise ValueError("missing or ambiguous split keys")
+        return header
+
+    def _read_source(self, path: Path, *, require_sample: bool = False) -> pl.DataFrame:
+        """Read raw rows identically for training, folds and feature calculation."""
+        overrides = None
+        if not self.historical:
+            header = self._split_header(path)
+            overrides = {"file_name": pl.String}
+            if "sample" in header:
+                overrides["sample"] = pl.String
+            elif require_sample:
+                raise ValueError("missing sample")
+        frame = pl.read_csv(
+            path, infer_schema_length=50000, schema_overrides=overrides,
+            null_values=["NA", "nan", "null", ""],
+        )
+        if not self.historical:
+            if frame.is_empty() or frame["file_name"].null_count():
+                raise ValueError("empty source or missing file_name")
+            if "sample" in frame.columns:
+                frame = numeric_samples(frame)
+        return add_base_labels(clean_labels(frame))
+
+    @staticmethod
+    def _split_groups(names: list[str], links: SplitLinks | None) -> list[int]:
+        """Stable group IDs in sorted name order, independent of external labels."""
+        links = links or SplitLinks({}, {})
+        ids: dict[str, int] = {}
+        groups = []
+        for name in names:
+            if not name:
+                raise ValueError("missing file_name")
+            key = links.group_key(identity(name)[0])
+            groups.append(ids.setdefault(key, len(ids)))
+        return groups
+
     def ensure_train_test_split(
         self, 
         test_size: float = 0.2, 
         random_state: int = 42,
-        force: bool = False
+        force: bool = False,
+        *,
+        links: SplitLinks | None = None,
     ) -> Tuple[Path, Path]:
         """
         Гарантирует существование разделенных файлов train.csv и test.csv.
         
-        Разделение происходит по уникальным файлам (file_name), чтобы избежать 
-        утечки данных - все точки одного файла попадают в один набор.
+        Для новых выборок доля задаётся по независимым группам H.
+        В historical=True единицей остаётся полное имя файла.
         
         Args:
             test_size: Доля тестовой выборки (по умолчанию 0.2 = 20%)
+            links: Подтверждённые связи версий и событий для нового разбиения.
             random_state: Seed для воспроизводимости
             force: Принудительно пересоздать файлы, даже если они существуют
             
@@ -111,7 +159,11 @@ class DatasetManager:
         train_path = self.data_dir / self.TRAIN_CSV
         test_path = self.data_dir / self.TEST_CSV
         
-        if train_path.exists() and test_path.exists() and not force:
+        if not force and (train_path.exists() or test_path.exists()):
+            if not (train_path.exists() and test_path.exists()):
+                raise ValueError("incomplete train/test pair, refusing to overwrite")
+            if links is not None:
+                raise ValueError("existing split: verify links with audit_release")
             print(f"[DatasetManager] Найдены существующие файлы: {train_path.name}, {test_path.name}")
             return train_path, test_path
 
@@ -121,22 +173,41 @@ class DatasetManager:
         if not main_path.exists():
             raise FileNotFoundError(f"Основной файл датасета не найден: {main_path}")
 
-        df = pl.read_csv(main_path, infer_schema_length=50000, null_values=["NA", "nan", "null", ""])
-        
-        from sklearn.model_selection import train_test_split
+        if self.historical:
+            from sklearn.model_selection import train_test_split
 
-        # Разбиваем по уникальным файлам
-        unique_files = df['file_name'].unique().to_list()
-        train_files, test_files = train_test_split(
-            unique_files, test_size=test_size, random_state=random_state
-        )
-        
-        train_df = df.filter(pl.col('file_name').is_in(train_files))
-        test_df = df.filter(pl.col('file_name').is_in(test_files))
-        
-        train_df.write_csv(train_path)
-        test_df.write_csv(test_path)
-        
+            if links is not None:
+                raise ValueError("historical split does not support links")
+            df = pl.read_csv(main_path, infer_schema_length=50000, null_values=["NA", "nan", "null", ""])
+            train_files, test_files = train_test_split(
+                df["file_name"].unique().to_list(), test_size=test_size, random_state=random_state
+            )
+        else:
+            from sklearn.model_selection import GroupShuffleSplit
+
+            header = self._split_header(main_path)
+            # Copy original cell values without inferring numeric IDs or replacing NaN.
+            df = pl.read_csv(main_path, infer_schema=False)
+            names = df["file_name"].unique().sort().to_list()
+            groups = self._split_groups(names, links)
+            if len(set(groups)) < 2:
+                raise ValueError("need at least two independent groups")
+            splitter = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=random_state)
+            train_idx, test_idx = next(splitter.split(names, groups=groups))
+            train_files = [names[i] for i in train_idx]
+            test_files = [names[i] for i in test_idx]
+
+        train_df = df.filter(pl.col("file_name").is_in(train_files))
+        test_df = df.filter(pl.col("file_name").is_in(test_files))
+        for part, path in ((train_df, train_path), (test_df, test_path)):
+            if self.historical:
+                part.write_csv(path)
+            else:
+                # Polars disambiguates repeated signal names internally.
+                with path.open("w", encoding="utf-8", newline="") as stream:
+                    csv.writer(stream, lineterminator="\n").writerow(header)
+                    part.write_csv(stream, include_header=False)
+
         print("[DatasetManager] Разбиение завершено:")
         print(f"  Train: {len(train_df):,} строк ({len(train_files)} файлов)")
         print(f"  Test:  {len(test_df):,} строк ({len(test_files)} файлов)")
@@ -150,17 +221,21 @@ class DatasetManager:
         self,
         n_splits: int = 5,
         random_state: int = 42,
-        force: bool = False
+        force: bool = False,
+        *,
+        links: SplitLinks | None = None,
     ) -> Path:
         """
         Генерирует стратифицированное K-Fold разбиение по осциллограммам.
         
-        Стратификация выполняется по комбинации меток (ML_1, ML_2, ML_3) на уровне файлов.
+        Стратификация по комбинации меток (ML_1, ML_2, ML_3) на уровне файлов.
+        Вне historical=True шины и окна связанных H остаются в одном фолде.
         Каждый fold определяет множество тестовых файлов; остальные — обучающие.
         Результат сохраняется в JSON для воспроизводимости.
         
         Args:
             n_splits: Количество фолдов (по умолчанию 5)
+            links: Подтверждённые связи версий и событий для нового разбиения.
             random_state: Seed для воспроизводимости
             force: Принудительно пересоздать файл, даже если он существует
             
@@ -172,6 +247,8 @@ class DatasetManager:
         output_path = self.data_dir / self.CV_SPLITS_JSON
         
         if output_path.exists() and not force:
+            if links is not None:
+                raise ValueError("existing CV split: verify links with audit_release")
             print(f"[DatasetManager] CV-разбиение уже существует: {output_path.name}")
             return output_path
         
@@ -181,8 +258,16 @@ class DatasetManager:
         if not main_path.exists():
             raise FileNotFoundError(f"Основной файл датасета не найден: {main_path}")
         
-        df = pl.read_csv(main_path, infer_schema_length=50000, null_values=["NA", "nan", "null", ""])
-        
+        labels = ["ML_1", "ML_2", "ML_3"]
+        if not self.historical:
+            header = self._split_header(main_path)
+            if any(header.count(label) != 1 for label in labels):
+                raise ValueError("missing or ambiguous CV labels")
+        df = pl.read_csv(
+            main_path, columns=["file_name", *labels],
+            infer_schema_length=50000, null_values=["NA", "nan", "null", ""],
+        )
+
         # Определяем стратификационный ключ для каждого файла
         # Используем комбинацию (has_ML1, has_ML2, has_ML3) как категорию
         files_info = df.group_by('file_name').agg([
@@ -202,13 +287,30 @@ class DatasetManager:
         file_names = files_info['file_name'].to_list()
         strata = files_info['stratum'].to_list()
         
-        # Используем StratifiedKFold из sklearn
-        from sklearn.model_selection import StratifiedKFold
-        
-        skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
-        
+        if self.historical:
+            from sklearn.model_selection import StratifiedKFold
+
+            if links is not None:
+                raise ValueError("historical split does not support links")
+            splitter = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
+            indices = splitter.split(file_names, strata)
+        else:
+            from sklearn.model_selection import StratifiedGroupKFold
+
+            groups = self._split_groups(file_names, links)
+            group_count = len(set(groups))
+            if group_count < n_splits:
+                raise ValueError("fewer independent groups than folds")
+            # Shuffle group IDs, keeping class counts attached to their groups.
+            # sklearn 1.7.2 shuffle=True permutes only the count matrix.
+            order = np.random.default_rng(random_state).permutation(group_count)
+            splitter = StratifiedGroupKFold(n_splits=n_splits)
+            indices = splitter.split(file_names, strata, order[groups])
+
         folds = []
-        for fold_idx, (train_idx, test_idx) in enumerate(skf.split(file_names, strata)):
+        for fold_idx, (train_idx, test_idx) in enumerate(indices):
+            if not len(train_idx) or not len(test_idx):
+                raise ValueError("empty CV partition")
             train_files = [file_names[i] for i in train_idx]
             test_files = [file_names[i] for i in test_idx]
             
@@ -243,6 +345,9 @@ class DatasetManager:
             "folds": folds
         }
         
+        if not self.historical:
+            result["grouping"] = "H+confirmed_links" if links is not None else "H"
+
         with open(output_path, 'w', encoding='utf-8') as f:
             _json.dump(result, f, ensure_ascii=False, indent=2)
         
@@ -301,19 +406,9 @@ class DatasetManager:
         train_files = fold_data['train_files']
         test_files = fold_data['test_files']
         
-        # Загружаем основной CSV
-        main_path = self.data_dir / self.MAIN_CSV
-        df = pl.read_csv(main_path, infer_schema_length=50000, null_values=["NA", "nan", "null", ""])
-        
-        train_df = df.filter(pl.col('file_name').is_in(train_files))
-        test_df = df.filter(pl.col('file_name').is_in(test_files))
-        
-        # Обработка меток (аналогично load_train_df / load_test_df)
-        train_df = clean_labels(train_df)
-        train_df = add_base_labels(train_df)
-        test_df = clean_labels(test_df)
-        test_df = add_base_labels(test_df)
-        
+        df = self._read_source(self.data_dir / self.MAIN_CSV)
+        train_df = df.filter(pl.col("file_name").is_in(train_files))
+        test_df = df.filter(pl.col("file_name").is_in(test_files))
         return train_df, test_df
 
     def _get_standardized_columns(self, df: pl.DataFrame) -> List[str]:
@@ -526,20 +621,7 @@ class DatasetManager:
     def _calculate_csv(
         self, source_path: Path, num_harmonics: int, phase_polar_h1_angle_only: bool
     ) -> pl.DataFrame:
-        test_df = pl.read_csv(
-            source_path,
-            infer_schema_length=50000,
-            schema_overrides=None
-            if self.historical
-            else {"file_name": pl.String, "sample": pl.String},
-            null_values=["NA", "nan", "null", ""],
-        )
-        if not self.historical:
-            if test_df.is_empty() or test_df["file_name"].null_count():
-                raise ValueError("empty source or missing file_name")
-            test_df = numeric_samples(test_df)
-        test_df = clean_labels(test_df)
-        test_df = add_base_labels(test_df)
+        test_df = self._read_source(source_path, require_sample=True)
 
         # Определяем колонки
         analog_cols = self._get_standardized_columns(test_df)
@@ -734,10 +816,10 @@ class DatasetManager:
         if precomputed:
             with self.open_precomputed(split, filename) as (_, _, load):
                 return load()
-        train, test = self.ensure_train_test_split()
-        frame = pl.read_csv(train if split == "train" else test, infer_schema_length=50000,
-                            null_values=["NA", "nan", "null", ""])
-        return add_base_labels(clean_labels(frame))
+        path = self.data_dir / (self.TRAIN_CSV if split == "train" else self.TEST_CSV)
+        if not path.exists():
+            self.ensure_train_test_split()
+        return self._read_source(path)
 
     def load_train_df(self, precomputed: bool = False, precomputed_filename: Optional[str] = None) -> pl.DataFrame:
         return self._load_split("train", precomputed, precomputed_filename)
