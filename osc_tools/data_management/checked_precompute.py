@@ -18,6 +18,7 @@ from osc_tools.features.feature_frame import (
     feature_frame,
 )
 from osc_tools.features.legacy_nominals import LegacyNominals
+from osc_tools.io.position_csv import read_original, verify_original
 from osc_tools.io.sample_table import check_sample_step, classify_label, numeric_samples
 from osc_tools.ml.labels import add_base_labels, clean_labels, get_ml_columns
 
@@ -61,6 +62,48 @@ class GroupPlan:
                 "voltage_source",
             } or column.startswith(("ML_", "Target_", "source__", "D__")):
                 raise ValueError(f"reserved column {column} at {role}")
+
+    def compare_analogs(
+        self, frame: pl.DataFrame, pair: dict, *, roles: Iterable[str] | None = None
+    ) -> dict:
+        """Compare mapped rows of one unnormalized window, including partial profiles."""
+        self.validate()
+        if (
+            frame.is_empty()
+            or not {"file_name", "sample"} <= set(frame.columns)
+            or frame["file_name"].n_unique() != 1
+            or not frame["file_name"][0]
+        ):
+            raise ValueError("expected one named analog window")
+        group = numeric_samples(frame)
+        check_sample_step(group)
+        start = group["sample"][0]
+        stop = start + group.height
+        record = read_original(pair, self.version)
+        if start < 0 or stop > record.total_samples:
+            raise ValueError("window outside analog pair")
+        result = {}
+        for role in self.signals if roles is None else roles:
+            signal = self.signals.get(role)
+            if not signal or signal.column not in group.columns or role in result:
+                raise ValueError(f"missing or repeated analog binding: {role}")
+            pos = signal.source_position
+            if pos > len(record.analog):
+                raise ValueError(f"{self.version}: missing A{pos}")
+            expected = np.asarray(record.analog[pos - 1][start:stop], dtype=np.float32)
+            actual = group[signal.column].cast(pl.Float32).to_numpy()
+            if not np.isfinite(actual).all() or not np.isfinite(expected).all():
+                raise ValueError(f"{role}: incomplete analog samples")
+            different = np.flatnonzero(actual != expected)
+            result[role] = {
+                "position": pos,
+                "compared": group.height,
+                "different": int(different.size),
+                "first": start + int(different[0]) if different.size else None,
+            }
+        if not result:
+            raise ValueError("no analog roles to compare")
+        return result
 
     @classmethod
     def from_ledger(
@@ -186,6 +229,12 @@ class CheckedPrecompute:
     num_harmonics: int = 9
     phase_polar_h1_angle_only: bool = False
     required_labels: tuple[str, ...] | None = None
+    analog_pairs: Mapping[str, dict] | None = None
+
+    def _pair(self, version: str) -> dict:
+        if self.analog_pairs is None or version not in self.analog_pairs:
+            raise ValueError(f"missing analog pair for {version}")
+        return self.analog_pairs[version]
 
     def _validate_options(self) -> None:
         fields = self.required_labels
@@ -214,6 +263,16 @@ class CheckedPrecompute:
             plan.validate()
         return {
             "schema": 3,
+            **(
+                {
+                    "analog_pairs": {
+                        v: verify_original(self._pair(v), v)
+                        for v in sorted({plan.version for plan in self.groups.values()})
+                    }
+                }
+                if self.analog_pairs is not None
+                else {}
+            ),
             **(
                 {"required_labels": sorted(self.required_labels)}
                 if self.required_labels
@@ -250,7 +309,8 @@ class CheckedPrecompute:
         bus: int,
     ) -> np.ndarray:
         """Отсчёты × 8 в относительных единицах. Пропуск в обязательном входе запрещён."""
-        check_sample_step(group)
+        if self.analog_pairs is None:
+            check_sample_step(group)
         plan = self.groups[name]
         quantities = {"IA": "Ip", "IB": "Ip", "IC": "Ip", "IN": "Iz"}
         quantities.update(
@@ -270,6 +330,16 @@ class CheckedPrecompute:
                 raise ValueError(f"reused source position or column at {role}")
             assignments[key] = bus, quantity
             columns.add(signal.column)
+        if self.analog_pairs is not None:
+            report = plan.compare_analogs(
+                group, self._pair(plan.version), roles=quantities
+            )
+            for role, row in report.items():
+                if row["different"]:
+                    raise ValueError(
+                        f"{plan.version} {role} A{row['position']}: "
+                        f"{row['different']} analog differences, first sample {row['first']}"
+                    )
         index = table.index_for(h, plan.version, assignments, allowed=self.allowed)
         raw = np.empty((group.height, 8), dtype=np.float32)
         for i, (role, quantity) in enumerate(quantities.items()):

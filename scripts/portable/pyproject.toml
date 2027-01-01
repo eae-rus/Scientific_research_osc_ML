@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "osc-tools-preprocessing"
-version = "0.11.0"
+version = "0.12.0"
 description = "Standalone COMTRADE metadata, naming, verified private copies and positional CSV"
 readme = "README.md"
 requires-python = ">=3.12"

@@ -687,3 +687,82 @@ def test_repeated_q_against_first_harmonic(tmp_path: Path, harmonics: int) -> No
         np.testing.assert_allclose(
             values, expected, atol=4 * np.finfo(np.float32).eps, rtol=0
         )
+
+
+def test_pair_representation_controls_analog_transfer(tmp_path: Path) -> None:
+    import struct
+
+    from osc_tools.io.position_csv import pair_record
+
+    job = example(tmp_path, ("BB",))
+    source = pl.read_csv(job.source)
+    source.with_columns(
+        pl.when(pl.col("sample") == 13).then(21).otherwise(pl.col("IA")).alias("IA")
+    ).write_csv(job.source)
+
+    def pair(kind: str, version: str) -> dict:
+        path = tmp_path / f"{kind}.cfg"
+        path.write_text(
+            "s,d,1999\n8,8A,0D\n"
+            + "".join(f"{i},A{i},A,,A,1,0,0,-1000,1000,1,1,S\n" for i in range(1, 9))
+            + "50\n1\n1600,40\n01/01/2000,00:00:00.000000\n01/01/2000,00:00:00.001250\n"
+            + kind
+            + "\n1\n",
+            encoding="utf8",
+        )
+        fmt = "<II8h" if kind == "BINARY" else "<II8f"
+        path.with_suffix(".dat").write_bytes(
+            b"".join(
+                struct.pack(
+                    fmt,
+                    i + 1,
+                    i * 625,
+                    20 + int(i == 13 and kind == "BINARY"),
+                    40,
+                    60,
+                    0,
+                    300,
+                    300,
+                    300,
+                    300,
+                )
+                for i in range(40)
+            )
+        )
+        return pair_record(path, version)
+
+    original = pair("FLOAT32", "v0")
+    labeled = pair("BINARY", "v1")
+    folder = tmp_path / "cache"
+    window = (
+        pl.read_csv(job.source).slice(10, 8).select("sample", "file_name", "IA", "IB")
+    )
+    plan = next(iter(job.groups.values()))
+    report = plan.compare_analogs(window, original, roles=["IA", "IB"])
+    assert report["IA"] == {"position": 1, "compared": 8, "different": 1, "first": 13}
+    assert report["IB"]["different"] == 0
+    assert (
+        replace(plan, version="v1").compare_analogs(window, labeled, roles=["IA"])[
+            "IA"
+        ]["different"]
+        == 0
+    )
+    wrong = replace(job, analog_pairs={"v0": original})
+    with pytest.raises(
+        ValueError, match="v0 IA A1: 1 analog differences, first sample 13"
+    ):
+        wrong.build(folder)
+    assert not folder.exists()
+    with pytest.raises(ValueError, match="declared version"):
+        replace(job, analog_pairs={"v0": labeled}).build(folder)
+    correct = replace(
+        job,
+        analog_pairs={"v1": labeled},
+        groups={k: replace(plan, version="v1") for k, plan in job.groups.items()},
+    )
+    assert correct.build(folder).height == 40
+    with pytest.raises(ValueError, match="incompatible"):
+        job.load(folder)
+    (tmp_path / "BINARY.dat").write_bytes((tmp_path / "FLOAT32.dat").read_bytes())
+    with pytest.raises(ValueError, match="named pair changed"):
+        correct.load(folder)

@@ -80,20 +80,34 @@ from scripts.evaluation._core.engineering_stats import (
     collapse_selected_to_model_level,
 )
 
-# --- engineering_plots ---
-from scripts.evaluation._core.engineering_plots import (
-    plot_engineering_bidirectional_bars,
-    build_error_severity_matrix,
-    plot_custom_confusion_matrix,
-    plot_multilabel_confusion_matrices,
-    plot_engineering_bars_combined,
-    generate_engineering_plot_pack,
-)
+# Importing evaluation metrics should not load matplotlib and seaborn.
+_PLOTS = {
+    "engineering_plots": (
+        "plot_engineering_bidirectional_bars",
+        "build_error_severity_matrix",
+        "plot_custom_confusion_matrix",
+        "plot_multilabel_confusion_matrices",
+        "plot_engineering_bars_combined",
+        "generate_engineering_plot_pack",
+    ),
+    "report_visualizer": (
+        "plot_learning_curves",
+        "plot_comparison",
+        "combine_training_histories",
+        "ReportVisualizer",
+    ),
+}
+__all__ = [name for name in globals() if not name.startswith("_")] + [
+    name for names in _PLOTS.values() for name in names
+]
 
-# --- report_visualizer ---
-from scripts.evaluation._core.report_visualizer import (
-    plot_learning_curves,
-    plot_comparison,
-    combine_training_histories,
-    ReportVisualizer,
-)
+
+def __getattr__(name: str) -> object:
+    from importlib import import_module
+
+    for module, names in _PLOTS.items():
+        if name in names:
+            value = getattr(import_module(f".{module}", __name__), name)
+            globals()[name] = value
+            return value
+    raise AttributeError(name)

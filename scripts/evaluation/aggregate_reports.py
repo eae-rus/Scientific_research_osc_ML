@@ -602,7 +602,12 @@ def aggregate_reports(
 
             # Полная оценка на тестовом датасете (GPU)
             if full_eval:
-                require_hier = current_target_level in ('full', 'full_by_levels')
+                data_options = config.get("data", {})
+                level = str(data_options.get("target_level") or current_target_level).lower()
+                require_hier = level in ("full", "full_by_levels")
+                subtype_policy = None
+                if require_hier or level == "level2":
+                    subtype_policy = "historical" if data_options.get("historical_precompute", False) else "2A"
                 model_name_cfg = str(config.get('model', {}).get('name', ''))
                 is_physics_baseline = (model_name_cfg == 'PhysicsBaseline')
 
@@ -632,8 +637,13 @@ def aggregate_reports(
                     exp_data['Full Eval Split'] = full_eval_split
                     skip_stats['full_eval_skipped'] += 1
 
-                elif needs_full_eval_recalc(existing_row, require_hierarchical=require_hier, eval_split=full_eval_split):
+                elif needs_full_eval_recalc(
+                    existing_row, require_hierarchical=require_hier,
+                    eval_split=full_eval_split, subtype_policy=subtype_policy,
+                ):
                     full_metrics = evaluate_full_test_dataset(exp_dir, config, data_dir, eval_split=full_eval_split)
+                    if subtype_policy:
+                        exp_data["Full Subtype Policy"] = subtype_policy
                     exp_data['Full Best Acc'] = full_metrics['full_best_acc']
                     exp_data['Full Best F1'] = full_metrics['full_best_f1']
                     exp_data['Full Final Acc'] = full_metrics['full_final_acc']
@@ -674,6 +684,8 @@ def aggregate_reports(
                     skip_stats['full_eval_recalc'] += 1
 
                 else:
+                    if subtype_policy:
+                        exp_data["Full Subtype Policy"] = subtype_policy
                     # Используем существующие данные из кэша
                     for k in ('Full Best Acc', 'Full Best F1', 'Full Final Acc',
                               'Full Final F1', 'Full Best ROC-AUC', 'Full Final ROC-AUC',

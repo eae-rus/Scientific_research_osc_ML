@@ -218,7 +218,7 @@ def _layout(
     return list(header), ledger, selected, originals
 
 
-def _read_record(item, originals):
+def _verified_bytes(item: dict) -> tuple[bytes, bytes]:
     path = Path(item["output"])
     dat_path = Path(item.get("dat_path", path.with_suffix(".dat")))
     if (
@@ -232,6 +232,28 @@ def _read_record(item, originals):
         item["dat_hash"],
     ):
         raise ValueError("named pair changed")
+    return cfg, dat
+
+
+def _require_original(item: dict, version: str) -> None:
+    if item["version"] != version or item.get("projection") is not None:
+        raise ValueError("expected original analog pair for the declared version")
+
+
+def verify_original(item: dict, version: str) -> dict:
+    """Check the original A coordinate system and return a path-independent cache key."""
+    _require_original(item, version)
+    _verified_bytes(item)
+    return {key: item[key] for key in ("cfg_hash", "dat_hash", "encoding")}
+
+
+def read_original(item: dict, version: str) -> Comtrade:
+    _require_original(item, version)
+    return _read_record(item, {}).record
+
+
+def _read_record(item: dict, originals: dict) -> _Decoded:
+    cfg, dat = _verified_bytes(item)
     return _decode(
         cfg,
         dat,

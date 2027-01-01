@@ -243,11 +243,16 @@ def audit_release(
         "links_supplied": supplied,
         "rows": _compare(original, pl.concat(list(frames.values()))),
         "membership": _membership(expected, names, links),
-        "caches": {
-            part: _compare(frames[part], _keys(path))
-            for part, path in (caches or {}).items()
-        },
+        "caches": {},
     }
+    for part, path in (caches or {}).items():
+        cached = _keys(path)
+        report = _compare(frames[part], cached)
+        report["common_by_part"] = {
+            side: report["common"] if side == part else _compare(rows, cached)["common"]
+            for side, rows in frames.items()
+        }
+        result["caches"][part] = report
     if sample_overlaps:
         result["sample_overlaps"] = _sample_overlaps(
             {part: _bounds(frame) for part, frame in frames.items()}

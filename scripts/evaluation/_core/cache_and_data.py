@@ -30,7 +30,9 @@ def load_existing_summary(csv_path: Path) -> Optional[pd.DataFrame]:
 def needs_full_eval_recalc(
     existing_row: Optional[pd.Series],
     require_hierarchical: bool = False,
-    eval_split: str = 'test'
+    eval_split: str = 'test',
+    *,
+    subtype_policy: str | None = None,
 ) -> bool:
     """
     Проверяет, нужен ли пересчёт full_eval для данной модели.
@@ -44,6 +46,11 @@ def needs_full_eval_recalc(
     """
     if existing_row is None:
         return True
+
+    if subtype_policy is not None:
+        stored = existing_row.get("Full Subtype Policy")
+        if ("historical" if pd.isna(stored) else stored) != subtype_policy:
+            return True
 
     # Если ранее метрики считались на другом split, нужен полный пересчёт.
     row_split = str(existing_row.get('Full Eval Split', 'test')).strip().lower()

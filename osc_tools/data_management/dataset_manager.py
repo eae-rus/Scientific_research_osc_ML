@@ -25,6 +25,7 @@ from typing import List, Optional, Dict, Tuple
 from collections.abc import Iterator, Callable
 from contextlib import contextmanager
 from . import feature_cache as cache
+from .label_coverage import PRESENT, coverage, prepare_targets, summarize_files
 from .source_splits import SplitLinks, identity
 from osc_tools.io.sample_table import check_sample_step, numeric_samples
 from tqdm import tqdm
@@ -118,6 +119,7 @@ class DatasetManager:
                 raise ValueError("empty source or missing file_name")
             if "sample" in frame.columns:
                 frame = numeric_samples(frame)
+            return prepare_targets(frame)
         return add_base_labels(clean_labels(frame))
 
     @staticmethod
@@ -217,6 +219,21 @@ class DatasetManager:
     # === Имя файла для хранения CV-разбиений ===
     CV_SPLITS_JSON = "cv_splits.json"
     
+    def _label_summary(self, path: Path) -> pl.DataFrame:
+        fields = [c for c in self._split_header(path) if c.startswith("ML_")]
+        if len(fields) != len(set(fields)):
+            raise ValueError("ambiguous ML fields")
+        return summarize_files(pl.read_csv(
+            path, columns=["file_name", *fields], infer_schema_length=50000,
+            null_values=["NA", "nan", "null", ""],
+        ))
+
+    def split_coverage(self, *, links: SplitLinks | None = None) -> dict:
+        """Read both existing parts without creating splits or loading features."""
+        train = self._label_summary(self.data_dir / self.TRAIN_CSV)
+        test = self._label_summary(self.data_dir / self.TEST_CSV)
+        return coverage(train, test, links)
+
     def generate_cv_splits(
         self,
         n_splits: int = 5,
@@ -228,7 +245,7 @@ class DatasetManager:
         """
         Генерирует стратифицированное K-Fold разбиение по осциллограммам.
         
-        Стратификация по комбинации меток (ML_1, ML_2, ML_3) на уровне файлов.
+        Стратификация по базовым целям с подтипами. В historical только прямые ML_1/2/3.
         Вне historical=True шины и окна связанных H остаются в одном фолде.
         Каждый fold определяет множество тестовых файлов; остальные — обучающие.
         Результат сохраняется в JSON для воспроизводимости.
@@ -258,25 +275,20 @@ class DatasetManager:
         if not main_path.exists():
             raise FileNotFoundError(f"Основной файл датасета не найден: {main_path}")
         
-        labels = ["ML_1", "ML_2", "ML_3"]
-        if not self.historical:
-            header = self._split_header(main_path)
-            if any(header.count(label) != 1 for label in labels):
-                raise ValueError("missing or ambiguous CV labels")
-        df = pl.read_csv(
-            main_path, columns=["file_name", *labels],
-            infer_schema_length=50000, null_values=["NA", "nan", "null", ""],
-        )
+        if self.historical:
+            labels = ["ML_1", "ML_2", "ML_3"]
+            df = pl.read_csv(
+                main_path, columns=["file_name", *labels],
+                infer_schema_length=50000, null_values=["NA", "nan", "null", ""],
+            )
+            files_info = df.group_by("file_name").agg(
+                *(pl.col(c).max().fill_null(0).cast(pl.Int8).alias(f"has_ML{i}")
+                  for i, c in enumerate(labels, 1)),
+                pl.len().alias("n_rows"),
+            ).sort("file_name")
+        else:
+            files_info = self._label_summary(main_path)
 
-        # Определяем стратификационный ключ для каждого файла
-        # Используем комбинацию (has_ML1, has_ML2, has_ML3) как категорию
-        files_info = df.group_by('file_name').agg([
-            pl.col('ML_1').max().fill_null(0).cast(pl.Int8).alias('has_ML1'),
-            pl.col('ML_2').max().fill_null(0).cast(pl.Int8).alias('has_ML2'),
-            pl.col('ML_3').max().fill_null(0).cast(pl.Int8).alias('has_ML3'),
-            pl.len().alias('n_rows')
-        ]).sort('file_name')
-        
         # Формируем стратификационный ключ как строку "ML1_ML2_ML3"
         files_info = files_info.with_columns(
             (pl.col('has_ML1').cast(pl.Utf8) + "_" + 
@@ -334,6 +346,12 @@ class DatasetManager:
                     }
                 }
             }
+            if not self.historical:
+                fold_data["stats"].update(
+                    coverage=coverage(train_info, test_info, links),
+                    unannotated={"train": int(train_info["unannotated"].sum()),
+                                 "test": int(test_info["unannotated"].sum())},
+                )
             folds.append(fold_data)
         
         # Формируем итоговый JSON
@@ -346,6 +364,7 @@ class DatasetManager:
         }
         
         if not self.historical:
+            result["stratification"] = "Target_ML_1/2/3"
             result["grouping"] = "H+confirmed_links" if links is not None else "H"
 
         with open(output_path, 'w', encoding='utf-8') as f:
@@ -583,7 +602,7 @@ class DatasetManager:
         def signature() -> dict:
             norm = self.custom_norm_path or self._get_norm_coef_path()
             return {
-                "schema": "dataset-manager-csv-2",
+                "schema": "dataset-manager-csv-3",
                 **cache.calculation_inputs(
                     source,
                     norm if self.custom_norm_path or norm.exists() else None,
@@ -626,6 +645,8 @@ class DatasetManager:
         # Определяем колонки
         analog_cols = self._get_standardized_columns(test_df)
         ml_cols = get_ml_columns(test_df)
+        if not self.historical:
+            ml_cols.append(PRESENT)
         # Загружаем коэффициенты нормализации
         norm_coef_path = self._get_norm_coef_path()
         norm_df = None
@@ -648,6 +669,22 @@ class DatasetManager:
                 frames = test_df.partition_by("file_name", maintain_order=True)
             for file_data in tqdm(frames, desc="Предрасчёт признаков"):
                 fname = file_data["file_name"][0]
+                if not self.historical:
+                    selected = analog_cols[4:]
+                    if not any(
+                        c in file_data and file_data[c].null_count() < file_data.height
+                        for c in selected
+                    ):
+                        others = [
+                            c for c in file_data.columns
+                            if c.split(" ")[0] in {"UA", "UB", "UC", "UN", "UAB", "UBC", "UCA", "UAC"}
+                            and c not in selected and file_data[c].null_count() < file_data.height
+                        ]
+                        if others:
+                            raise ValueError(
+                                f"{fname}: missing voltage inputs {selected}, "
+                                f"other measurements {others}"
+                            )
                 analog = file_data.select(analog_cols)
                 raw_values = analog.to_numpy().astype(np.float32)
                 if self.historical:

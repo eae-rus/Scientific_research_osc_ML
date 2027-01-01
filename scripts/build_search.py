@@ -30,7 +30,7 @@ PIPELINE_FILES = tuple(dict.fromkeys((*CFG_FILES, *CSV_FILES))) + (
     "osc_tools/features/legacy_nominals.py", "osc_tools/prepare.py",
     "osc_tools/features/feature_frame.py", "osc_tools/features/phasor.py",
     "osc_tools/features/polar.py", "osc_tools/ml/__init__.py", "osc_tools/ml/labels.py",
-    "osc_tools/data_management/split_audit.py",
+    "osc_tools/data_management/split_audit.py", "osc_tools/data_management/label_coverage.py",
     "osc_tools/core/group_split.py", "osc_tools/data_management/source_splits.py",
     "osc_tools/data_management/feature_cache.py", "osc_tools/data_management/checked_precompute.py",
 )
@@ -84,7 +84,7 @@ def build(destination, profile="search"):
             shutil.copyfile(metadata, destination / "pyproject.toml")
             (destination / "digital.csv").write_text(
                 "Key,universal_code\nTrip,TRIP\n", encoding="utf8")
-        versions = {"csv":"csv-6", "pipeline":"pipeline-11", "comtrade":"comtrade-7"}
+        versions = {"csv":"csv-6", "pipeline":"pipeline-12", "comtrade":"comtrade-7"}
         return _package(destination, versions[profile], required, [])
     guide = repo / "notebooks/001_run_search_oscillograms_guide.ipynb"
     book = json.loads(guide.read_text(encoding="utf8"))
