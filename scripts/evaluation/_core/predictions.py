@@ -185,6 +185,9 @@ def add_best_final_selection_columns(summary_df: pd.DataFrame) -> pd.DataFrame:
 
     df['Selected Weights'] = np.where(best_vals >= final_vals, 'Best', 'Final')
     df['Selected Test F1'] = np.where(best_vals >= final_vals, best_vals, final_vals)
+    unavailable = (best_vals < 0) & (final_vals < 0)
+    df.loc[unavailable, "Selected Weights"] = "N/A"
+    df.loc[unavailable, "Selected Test F1"] = np.nan
     return df
 
 

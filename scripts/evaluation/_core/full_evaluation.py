@@ -16,7 +16,7 @@ from torch.utils.data import DataLoader
 from sklearn.metrics import accuracy_score, f1_score, balanced_accuracy_score, roc_auc_score
 
 from scripts.evaluation.evaluation_data import _get_test_data_cached, _test_data_cache as _test_data_cache
-from osc_tools.data_management.label_coverage import subtype_scores
+from osc_tools.data_management.label_coverage import subtype_metrics
 from osc_tools.ml.precomputed_dataset import PrecomputedDataset
 
 from scripts.evaluation._core.model_utils import (
@@ -228,7 +228,7 @@ def evaluate_model_full(
     names = getattr(test_loader.dataset, "target_columns", None)
     subtypes = (
         mode == "multilabel" and not historical and names is not None
-        and any(c.startswith("ML_") for c in names)
+        and any(c.startswith("ML_") and c.count("_") > 1 for c in names)
     )
     report = None
 
@@ -259,20 +259,18 @@ def evaluate_model_full(
             per_class_support = class_counts.tolist()
         else:
             balanced_acc = 0.0
-            if all_targets.ndim == 2 and all_targets.size > 0:
+            if not subtypes and all_targets.ndim == 2 and all_targets.size > 0:
                 per_class_support = all_targets.sum(axis=0).astype(int).tolist()
 
-        if subtypes and all_targets.ndim == 2 and all_targets.shape[1] == 1:
-            per_class_f1 = [f1_score(all_targets[:, 0], all_preds[:, 0], zero_division=0)]
+        if subtypes:
+            report = subtype_metrics(names, all_targets, all_preds)
+            f1 = report["macro_f1"]
+            per_class_f1 = [field["f1"] for field in report["fields"].values()]
+            per_class_support = [field["support"] for field in report["fields"].values()]
         else:
             per_class_f1 = f1_score(all_targets, all_preds, average=None, zero_division=0).tolist()
-        if subtypes:
-            report = subtype_scores(names, per_class_f1)
-            f1 = report["macro_f1"]
-            per_class_f1 = list(report["per_field"].values())
-        else:
             f1 = float(np.mean(per_class_f1))
-    
+
     # === ROC-AUC ===
     roc_auc = 0.0
     per_class_roc_auc = []
@@ -296,13 +294,13 @@ def evaluate_model_full(
                 num_classes = all_targets.shape[1] if all_targets.ndim == 2 else 1
                 valid_aucs = []
                 for cls_idx in range(num_classes):
-                    if report is not None and not report["mask"][names[cls_idx]]:
+                    if report is not None and not report["previous_2A"]["mask"][names[cls_idx]]:
                         per_class_roc_auc.append(None)
                         continue
                     y_true_cls = all_targets[:, cls_idx]
                     y_prob_cls = all_probs[:, cls_idx]
                     if len(np.unique(y_true_cls)) < 2:
-                        per_class_roc_auc.append(0.0)
+                        per_class_roc_auc.append(None if report else 0.0)
                     else:
                         cls_auc = roc_auc_score(y_true_cls, y_prob_cls)
                         per_class_roc_auc.append(float(cls_auc))
@@ -315,7 +313,7 @@ def evaluate_model_full(
             per_class_roc_auc = []
     
     return {
-        **({"subtypes_2A": report} if report is not None else {}),
+        **({"subtypes_2A": report["previous_2A"], "subtypes": report} if report else {}),
         'acc': acc,
         'f1': f1,
         'balanced_acc': balanced_acc,
@@ -650,6 +648,7 @@ def evaluate_full_test_dataset(
                     results['full_best_per_class_f1'] = best_metrics['per_class_f1']
                     if "subtypes_2A" in best_metrics:
                         results["full_best_2A"] = best_metrics["subtypes_2A"]
+                        results["full_best_subtypes"] = best_metrics["subtypes"]
                     results['full_best_roc_auc'] = best_metrics.get('roc_auc', 0.0)
                     results['full_best_per_class_roc_auc'] = best_metrics.get('per_class_roc_auc', [])
                     best_support = best_metrics.get('per_class_support', [])
@@ -717,6 +716,7 @@ def evaluate_full_test_dataset(
                     results['full_final_per_class_f1'] = final_metrics['per_class_f1']
                     if "subtypes_2A" in final_metrics:
                         results["full_final_2A"] = final_metrics["subtypes_2A"]
+                        results["full_final_subtypes"] = final_metrics["subtypes"]
                     results['full_final_roc_auc'] = final_metrics.get('roc_auc', 0.0)
                     results['full_final_per_class_roc_auc'] = final_metrics.get('per_class_roc_auc', [])
                     final_support = final_metrics.get('per_class_support', [])

@@ -47,7 +47,10 @@ from scripts.evaluation._core.constants import (
     FULL_EVAL_SPLIT_DEFAULT,
 )
 
+from osc_tools.data_management.dataset_manager import DatasetManager
+from osc_tools.data_management.label_coverage import SUBTYPE_POLICY
 from scripts.evaluation._core.cache_and_data import (
+    subtype_summary,
     load_existing_summary,
     needs_full_eval_recalc,
     needs_benchmark_recalc,
@@ -147,24 +150,18 @@ def aggregate_by_fold_seed(df: pd.DataFrame) -> Optional[pd.DataFrame]:
     
     # Колонки для группировки (идентифицируют конфигурацию эксперимента)
     group_cols = ['ExpID', 'Model', 'Complexity', 'Features', 'Sampling', 'TargetLevel']
+    group_cols.extend(["Full Subtype Policy", "Full Eval Split"])
     group_cols = [c for c in group_cols if c in fold_df.columns]
     
     # Числовые метрики для агрегации
     metric_cols = ['Val F1', 'Val Loss', 'Val Acc', 'Params', 'Epochs']
     # Добавляем full_eval метрики если они есть (исключаем строковые колонки)
-    non_numeric_full_cols = {'Full Eval Split'}
-    for col in fold_df.columns:
-        if col in non_numeric_full_cols:
-            continue
-        if col.startswith('Full ') or col.startswith('Class_') or col == 'CPU Inf (ms)':
-            metric_cols.append(col)
+    metric_cols.extend(
+        col for col in fold_df.select_dtypes(include="number")
+        if col not in group_cols and (col.startswith(("Full ", "Class_")) or col == "CPU Inf (ms)")
+    )
     metric_cols = [c for c in metric_cols if c in fold_df.columns]
-    
-    # Агрегация
-    agg_dict = {}
-    for col in metric_cols:
-        agg_dict[col] = ['mean', 'std', 'count']
-    
+
     grouped = fold_df.groupby(group_cols, dropna=False)[metric_cols].agg(['mean', 'std', 'count'])
     
     # Расплющиваем мультииндексные колонки
@@ -477,6 +474,7 @@ def aggregate_reports(
 
     # Загружаем существующий отчёт для пропуска уже посчитанных моделей
     existing_df = load_existing_summary(csv_path) if csv_path else None
+    source_coverage = None
     
     # Счётчики для статистики пропусков
     skip_stats = {
@@ -607,7 +605,7 @@ def aggregate_reports(
                 require_hier = level in ("full", "full_by_levels")
                 subtype_policy = None
                 if require_hier or level == "level2":
-                    subtype_policy = "historical" if data_options.get("historical_precompute", False) else "2A"
+                    subtype_policy = "historical" if data_options.get("historical_precompute", False) else SUBTYPE_POLICY
                 model_name_cfg = str(config.get('model', {}).get('name', ''))
                 is_physics_baseline = (model_name_cfg == 'PhysicsBaseline')
 
@@ -675,6 +673,13 @@ def aggregate_reports(
                             for cls_name, val in full_metrics.get(map_key, {}).items():
                                 exp_data[prefix_map[map_key].format(cls_name)] = val
 
+                    if subtype_policy == SUBTYPE_POLICY:
+                        if source_coverage is None:
+                            manager = DatasetManager(data_dir)
+                            if all((manager.data_dir / name).is_file() for name in (manager.TRAIN_CSV, manager.TEST_CSV)):
+                                source_coverage = manager.split_coverage()
+                        exp_data.update(subtype_summary(full_metrics, source_coverage))
+
                     # Per-class F1 для radar charts
                     for idx_cls, val in enumerate(full_metrics.get('full_best_per_class_f1', [])):
                         exp_data[f'Class_{idx_cls}_F1'] = val
@@ -686,6 +691,10 @@ def aggregate_reports(
                 else:
                     if subtype_policy:
                         exp_data["Full Subtype Policy"] = subtype_policy
+                    if subtype_policy == SUBTYPE_POLICY:
+                        for column in existing_row.index:
+                            if column.endswith((" F1 Denominator", " FP", " Subtypes", " Subtype Coverage")):
+                                exp_data[column] = existing_row[column]
                     # Используем существующие данные из кэша
                     for k in ('Full Best Acc', 'Full Best F1', 'Full Final Acc',
                               'Full Final F1', 'Full Best ROC-AUC', 'Full Final ROC-AUC',
@@ -733,7 +742,10 @@ def aggregate_reports(
         print("Эксперименты не найдены.")
         return
 
-    df = pd.DataFrame(experiments).fillna(0)
+    df = pd.DataFrame(experiments)
+    # Missing subtype scores, including an empty denominator, must survive CSV export.
+    fill = {c: 0 for c in df if c not in ("Fold", "SeedIdx") and not c.startswith(("Full ", "Class_"))}
+    df = df.fillna(fill)
     df = add_best_final_selection_columns(df)
 
     # Перезагружаем предсказания (CSV могли появиться после full_eval)
@@ -744,6 +756,10 @@ def aggregate_reports(
 
     # Выбор Best/Final по фактическому F1
     prediction_selection_df, selected_by_experiment = choose_selected_predictions_per_experiment(exp_predictions)
+    if not prediction_selection_df.empty and "Full Subtype Policy" in df:
+        # Legacy prediction CSVs do not carry the named subtype mask.
+        protected = df.loc[df["Full Subtype Policy"] == SUBTYPE_POLICY, "Experiment"]
+        prediction_selection_df = prediction_selection_df[~prediction_selection_df["Experiment"].isin(protected)]
     if not prediction_selection_df.empty:
         df = df.merge(prediction_selection_df, how='left', on='Experiment', suffixes=('', '_pred'))
         if 'Selected Weights_pred' in df.columns:

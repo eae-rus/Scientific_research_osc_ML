@@ -4,6 +4,9 @@
 Функции загрузки метрик, конфигов и кэша summary_report.
 """
 import json
+import math
+
+from osc_tools.data_management.label_coverage import SUBTYPE_POLICY, subtype_counts
 import sys
 import pandas as pd
 from pathlib import Path
@@ -25,6 +28,56 @@ def load_existing_summary(csv_path: Path) -> Optional[pd.DataFrame]:
         except Exception as e:
             print(f"[Cache] Ошибка загрузки {csv_path}: {e}")
     return None
+
+
+def subtype_summary(metrics: dict, coverage: dict | None) -> dict:
+    """Flat CSV fields and named counts. Source coverage is distinct from evaluated windows."""
+    row = {"Full Subtype Policy": SUBTYPE_POLICY}
+    for tag in ("Best", "Final"):
+        report = metrics.get(f"full_{tag.lower()}_subtypes")
+        if not report:
+            row[f"Full {tag} F1"] = None
+            row[f"Full {tag} ROC-AUC"] = None
+            continue
+        if report["policy"] != SUBTYPE_POLICY:
+            raise ValueError("incompatible subtype policy")
+        fields = report["fields"]
+        row[f"Full {tag} F1"] = report["macro_f1"]
+        row[f"Full {tag} F1 Denominator"] = report["denominator"]
+        row[f"Full {tag} FP"] = sum(item["fp"] for item in fields.values())
+        row[f"Full {tag} Subtypes"] = json.dumps(fields, allow_nan=False)
+    row["Full Subtype Coverage"] = json.dumps(coverage, allow_nan=False)
+    return row
+
+
+def _valid_subtype_summary(row: pd.Series) -> bool:
+    """A legitimate empty mean must be backed by the named exclusions."""
+    try:
+        for tag in ("Best", "Final"):
+            fields = json.loads(row[f"Full {tag} Subtypes"])
+            if not isinstance(fields, dict) or not fields:
+                return False
+            counts = [(item["tp"], item["fp"], item["fn"]) for item in fields.values()]
+            expected = subtype_counts(list(fields), counts)
+            if (
+                expected["fields"] != fields
+                or expected["denominator"] != row[f"Full {tag} F1 Denominator"]
+            ):
+                return False
+            if sum(field["fp"] for field in fields.values()) != row[f"Full {tag} FP"]:
+                return False
+            mean = row[f"Full {tag} F1"]
+            if expected["denominator"]:
+                # Pandas' CSV reader may round the final decimal of a Float64.
+                if not math.isclose(
+                    mean, expected["macro_f1"], rel_tol=0, abs_tol=1e-14
+                ):
+                    return False
+            elif not pd.isna(mean):
+                return False
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+    return True
 
 
 def needs_full_eval_recalc(
@@ -58,6 +111,10 @@ def needs_full_eval_recalc(
     if row_split != req_split:
         return True
     
+    current = subtype_policy == SUBTYPE_POLICY
+    if current and not _valid_subtype_summary(existing_row):
+        return True
+
     # Проверяем ключевые метрики на 0
     full_eval_cols = [
         'Full Best Acc', 'Full Best F1', 'Full Final Acc', 'Full Final F1',
@@ -65,6 +122,8 @@ def needs_full_eval_recalc(
     ]
     
     for col in full_eval_cols:
+        if current and col.endswith((" F1", " Acc")):
+            continue
         if col in existing_row.index:
             val = existing_row[col]
             if pd.isna(val) or val == 0 or val == 0.0:
@@ -74,7 +133,7 @@ def needs_full_eval_recalc(
     if 'Full Best ROC-AUC' not in existing_row.index:
         return True
     roc_val = existing_row.get('Full Best ROC-AUC', 0)
-    if pd.isna(roc_val) or roc_val == 0 or roc_val == 0.0:
+    if not current and (pd.isna(roc_val) or roc_val == 0):
         return True
     
     if require_hierarchical:
@@ -88,7 +147,7 @@ def needs_full_eval_recalc(
         for col in hier_cols:
             if col in existing_row.index:
                 val = existing_row[col]
-                if pd.isna(val) or val == 0 or val == 0.0:
+                if pd.isna(val) or (val == 0 and not (current and col.startswith("Hier Base"))):
                     return True
             else:
                 return True

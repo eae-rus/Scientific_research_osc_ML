@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 
+import numpy as np
 import polars as pl
 
 from osc_tools.ml.labels import add_base_labels, clean_labels, get_ml_columns
@@ -9,6 +10,7 @@ from osc_tools.ml.labels import add_base_labels, clean_labels, get_ml_columns
 from .source_splits import SplitLinks, identity
 
 EXCLUDED_2A = frozenset({"ML_2_4", "ML_2_4_2", "ML_3_3_2", "ML_3_4_2", "ML_3_5"})
+SUBTYPE_POLICY = "2A+3A"
 PRESENT = "labels_present"
 
 
@@ -94,4 +96,71 @@ def subtype_scores(names: Sequence[str], scores: Sequence[float]) -> dict:
         "mask": mask,
         "per_field": values,
         "macro_f1": sum(included) / len(included) if included else None,
+    }
+
+
+def subtype_metrics(
+    names: Sequence[str], targets: np.ndarray, predictions: np.ndarray
+) -> dict:
+    """Binary matrices [evaluated samples, named outputs], without missing values.
+
+    Keep all counts, including excluded fields. An empty F1 denominator gives None.
+    """
+    if (
+        targets.ndim != 2
+        or targets.shape != predictions.shape
+        or targets.shape[1] != len(names)
+    ):
+        raise ValueError("expected matching sample by target matrices")
+    if any(not np.logical_or(a == 0, a == 1).all() for a in (targets, predictions)):
+        raise ValueError("expected binary targets and predictions")
+    support = np.count_nonzero(targets, axis=0)
+    predicted = np.count_nonzero(predictions, axis=0)
+    tp = np.count_nonzero(np.logical_and(targets, predictions), axis=0)
+    counts = [
+        (int(t), int(p - t), int(y - t))
+        for t, p, y in zip(tp, predicted, support, strict=True)
+    ]
+    return subtype_counts(names, counts)
+
+
+def subtype_counts(
+    names: Sequence[str], counts: Sequence[tuple[int, int, int]]
+) -> dict:
+    """Score each field from (TP, FP, FN) over evaluated samples, in target order."""
+    scores = []
+    for tp, fp, fn in counts:
+        if any(type(x) is not int or x < 0 for x in (tp, fp, fn)):
+            raise ValueError("invalid subtype counts")
+        denominator = 2 * tp + fp + fn
+        scores.append(2 * tp / denominator if denominator else 0.0)
+    previous = subtype_scores(names, scores)
+    fields = {}
+    included = []
+    for name, (tp, fp, fn) in zip(names, counts, strict=True):
+        reason = None
+        if not previous["mask"][name]:
+            reason = "excluded_2A"
+        elif not (tp or fp or fn):
+            reason = "empty_3A"
+        else:
+            included.append(name)
+        fields[name] = {
+            "support": tp + fn,
+            "predicted": tp + fp,
+            "tp": tp,
+            "fp": fp,
+            "fn": fn,
+            "excluded": reason,
+            "f1": None if reason else previous["per_field"][name],
+        }
+    return {
+        "policy": SUBTYPE_POLICY,
+        "fields": fields,
+        "included": included,
+        "denominator": len(included),
+        "macro_f1": sum(fields[c]["f1"] for c in included) / len(included)
+        if included
+        else None,
+        "previous_2A": previous,
     }
