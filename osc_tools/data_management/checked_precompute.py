@@ -173,7 +173,7 @@ class InputReport:
     invalid_labels: dict[str, int] = field(default_factory=dict)
 
 
-def _coverage(
+def voltage_coverage(
     group: pl.DataFrame, signals: Mapping[str, Signal]
 ) -> dict[str, VoltageCoverage]:
     result = {}
@@ -187,11 +187,17 @@ def _coverage(
                 missing.append(column)
                 continue
             values = group[column].cast(pl.Float64)
-            nulls += values.null_count()
-            nan += values.is_nan().sum()
-            infinite += values.is_infinite().sum()
-            zeros += (values == 0).sum()
-            nonzero += (values.is_finite() & (values != 0)).sum()
+            # В NumPy null и NaN объединяются. Число исходных null берём до перехода.
+            absent = values.null_count()
+            array = values.to_numpy()
+            n_nan = int(np.isnan(array).sum())
+            n_inf = int(np.isinf(array).sum())
+            n_zero = int((array == 0).sum())
+            nulls += absent
+            nan += n_nan - absent
+            infinite += n_inf
+            zeros += n_zero
+            nonzero += len(array) - n_nan - n_inf - n_zero
         result[kind] = VoltageCoverage(
             tuple(missing), nulls, nan, infinite, zeros, nonzero
         )
@@ -201,20 +207,38 @@ def _coverage(
 def select_voltage(group: pl.DataFrame, plan: GroupPlan) -> str:
     """Выбрать один источник на всю группу. Нулевая амплитуда не означает обрыв."""
     plan.validate()
-    return _choose_voltage(_coverage(group, plan.signals), plan)
+    return choose_voltage(voltage_coverage(group, plan.signals), plan.voltage)
 
 
-def _choose_voltage(coverage: dict[str, VoltageCoverage], plan: GroupPlan) -> str:
+def choose_voltage(coverage: dict[str, VoltageCoverage], selected: str | None) -> str:
     present = {kind for kind, stats in coverage.items() if stats.measured}
-    if plan.voltage is not None:
-        if plan.voltage not in present:
-            raise ValueError(f"missing selected voltage {plan.voltage}")
-        return plan.voltage
+    if selected is not None:
+        if selected not in present:
+            raise ValueError(f"missing selected voltage {selected}")
+        return selected
     if not present:
         raise ValueError("no measured BB or CL")
     if len(present) != 1:
         raise ValueError("both BB and CL present, select one explicitly")
     return present.pop()
+
+
+def input_quantities(voltage: str | None) -> dict[str, str]:
+    """Порядок входов IA…UN. Без выбранного источника делитель U неизвестен."""
+    result = dict.fromkeys(RAW_CHANNELS[:3], "Ip")
+    result["IN"] = "Iz"
+    for role in RAW_CHANNELS[4:]:
+        key = f"{role} {voltage}" if voltage else role
+        result[key] = {"BB": "Ub", "CL": "Uc"}.get(voltage, "")
+    return result
+
+
+def scale_samples(samples: pl.Series, divisor: float, out: np.ndarray, role: str) -> None:
+    """Один канал в порядке отсчётов. Деление в Float64, округление до Float32 один раз."""
+    with np.errstate(over="ignore", invalid="ignore"):
+        np.divide(samples.to_numpy(), divisor, out=out, dtype=np.float64)
+    if not np.isfinite(out).all():
+        raise ValueError(f"{role}: nonfinite normalized input")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -312,13 +336,7 @@ class CheckedPrecompute:
         if self.analog_pairs is None:
             check_sample_step(group)
         plan = self.groups[name]
-        quantities = {"IA": "Ip", "IB": "Ip", "IC": "Ip", "IN": "Iz"}
-        quantities.update(
-            {
-                f"U{phase} {voltage}": "Ub" if voltage == "BB" else "Uc"
-                for phase in "ABCN"
-            }
-        )
+        quantities = input_quantities(voltage)
         assignments = {}
         columns = set()
         for role, quantity in quantities.items():
@@ -358,13 +376,7 @@ class CheckedPrecompute:
             status, divisor = index.checked_divisor(channel, bus=bus, quantity=quantity)
             if divisor is None:
                 raise ValueError(f"{role} at A{signal.source_position}: {status}")
-            # Как в normalize, делим в Float64 и округляем лишь при записи в Float32.
-            with np.errstate(over="ignore", invalid="ignore"):
-                np.divide(samples.to_numpy(), divisor, out=raw[:, i], dtype=np.float64)
-            if not np.isfinite(raw[:, i]).all():
-                raise ValueError(
-                    f"{role} at A{signal.source_position}: nonfinite normalized input"
-                )
+            scale_samples(samples, divisor, raw[:, i], f"{role} at A{signal.source_position}")
         return raw
 
     def _read_source(self, *, inspect: bool = False) -> pl.DataFrame:
@@ -427,7 +439,7 @@ class CheckedPrecompute:
             try:
                 if plan is not None:
                     plan.validate()
-                coverage = _coverage(group, plan.signals if plan else {})
+                coverage = voltage_coverage(group, plan.signals if plan else {})
                 if plan is None:
                     raise ValueError("missing group plan")
                 h, bus = identity(name)
@@ -435,7 +447,7 @@ class CheckedPrecompute:
                     raise ValueError(
                         "Diff current has no approved eight-channel mapping"
                     )
-                voltage = _choose_voltage(coverage, plan)
+                voltage = choose_voltage(coverage, plan.voltage)
                 if self.required_labels and (
                     any(missing.values()) or any(invalid.values())
                 ):

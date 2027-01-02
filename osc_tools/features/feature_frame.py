@@ -14,15 +14,40 @@ from .phasor import (
 )
 from .polar import calculate_polar_features
 
-FORMULA = "trailing-window-1"
+FORMULA = "trailing-window-1-pq64"
 FFT_WINDOW = 32
 SAMPLING_RATE = 1600
 RAW_CHANNELS = ("IA", "IB", "IC", "IN", "UA", "UB", "UC", "UN")
+SYMMETRIC_CHANNELS = ("I1", "I2", "I0", "U1", "U2", "U0")
 CLARKE_CHANNELS = ("I_alpha", "I_beta", "I_zero", "U_alpha", "U_beta", "U_zero")
 
 
 def harmonic_suffix(index: int) -> str:
     return "" if index == 1 else f"_h{index}"
+
+
+def feature_columns(mode: str, harmonics: int) -> list[str]:
+    """Порядок каналов в CSV, затем гармоник от первой до harmonics."""
+    if mode == "raw":
+        return list(RAW_CHANNELS)
+    if mode == "alpha_beta":
+        return list(CLARKE_CHANNELS)
+    if mode == "power":
+        return [f"{part}_{ch}" for ch in RAW_CHANNELS[:4] for part in ("P", "Q")]
+    if mode in ("symmetric", "symmetric_polar"):
+        channels = SYMMETRIC_CHANNELS
+    elif mode in ("phase_complex", "phase_polar", "phase_polar_h1_angle"):
+        channels = RAW_CHANNELS
+    else:
+        raise ValueError(f"Неизвестный feature_mode: {mode}")
+    parts = ("mag", "angle") if "polar" in mode else ("re", "im")
+    return [
+        f"{ch}{harmonic_suffix(h)}_{part}"
+        for ch in channels
+        for h in range(1, max(1, int(harmonics)) + 1)
+        for part in parts
+        if not (mode == "phase_polar_h1_angle" and h > 1 and part == "angle")
+    ]
 
 
 def feature_frame(
@@ -43,29 +68,13 @@ def feature_frame(
     каждого окна. historical воспроизводит выбор по всей записи.
     """
     target_cols = get_target_columns("base")
-    # Имена колонок для расчётных признаков
-    phase_polar_names: list[str] = []
-    phase_complex_names: list[str] = []
-    symmetric_rect_names: list[str] = []
-    symmetric_polar_names: list[str] = []
-    power_names = ["P_IA", "Q_IA", "P_IB", "Q_IB", "P_IC", "Q_IC", "P_IN", "Q_IN"]
+    polar_mode = "phase_polar_h1_angle" if phase_polar_h1_angle_only else "phase_polar"
+    phase_polar_names = feature_columns(polar_mode, num_harmonics)
+    phase_complex_names = feature_columns("phase_complex", num_harmonics)
+    symmetric_rect_names = feature_columns("symmetric", num_harmonics)
+    symmetric_polar_names = feature_columns("symmetric_polar", num_harmonics)
+    power_names = feature_columns("power", num_harmonics)
     alpha_beta_names = CLARKE_CHANNELS
-
-    for ch in RAW_CHANNELS:
-        for h in range(1, num_harmonics + 1):
-            suffix = harmonic_suffix(h)
-            phase_polar_names.append(f"{ch}{suffix}_mag")
-            if (not phase_polar_h1_angle_only) or h == 1:
-                phase_polar_names.append(f"{ch}{suffix}_angle")
-            phase_complex_names.extend([f"{ch}{suffix}_re", f"{ch}{suffix}_im"])
-
-    for comp in ["I1", "I2", "I0", "U1", "U2", "U0"]:
-        for h in range(1, num_harmonics + 1):
-            suffix = harmonic_suffix(h)
-            symmetric_rect_names.extend([f"{comp}{suffix}_re", f"{comp}{suffix}_im"])
-            symmetric_polar_names.extend(
-                [f"{comp}{suffix}_mag", f"{comp}{suffix}_angle"]
-            )
 
     frames = []
     for file_data, raw_values, missing_ch in groups:
@@ -164,13 +173,6 @@ def feature_frame(
         symmetric_rect = np.stack(symmetric_rect_list, axis=1).astype(np.float32)
         symmetric_rect = np.nan_to_num(symmetric_rect, nan=0.0, posinf=0.0, neginf=0.0)
 
-        # Маркируем симм. составляющие: I1/I2/I0 зависят от 3 фаз тока,
-        # U1/U2/U0 — от 3 фаз напряжения
-        if i_phases_missing:
-            symmetric_rect[:, : 3 * 2 * _H] = np.nan
-        if u_phases_missing:
-            symmetric_rect[:, 3 * 2 * _H :] = np.nan
-
         # Symmetric Polar (Mag/Angle)
         symmetric_complex = np.stack(components, axis=1)  # (Time, 6, H)
         symmetric_complex_flat = symmetric_complex.reshape(
@@ -181,17 +183,26 @@ def feature_frame(
             symmetric_polar, nan=0.0, posinf=0.0, neginf=0.0
         )
 
-        # Маркируем симм. составляющие (полярные)
-        if i_phases_missing:
-            symmetric_polar[:, : 3 * 2 * _H] = np.nan
-        if u_phases_missing:
-            symmetric_polar[:, 3 * 2 * _H :] = np.nan
+        # При неполных фазах доступны только непосредственно измеренные IN/3 и UN/3.
+        for offset, incomplete, neutral in (
+            (0, i_phases_missing, 3), (3, u_phases_missing, 7)
+        ):
+            if incomplete:
+                count = 3 if historical or missing_ch[neutral] else 2
+                cols = slice(offset * 2 * _H, (offset + count) * 2 * _H)
+                symmetric_rect[:, cols] = np.nan
+                symmetric_polar[:, cols] = np.nan
 
         # Power (P/Q) для пар IA/UA, IB/UB, IC/UC, IN/UN
         power_features = []
         for i_idx, u_idx in zip(range(4), range(4, 8)):
             i_phasor = phasors[i_idx][:, 0]
             u_phasor = phasors[u_idx][:, 0]
+            if not historical:
+                # Произведения Float32 точны в Float64. При U = I мнимая часть
+                # должна быть нулём независимо от векторизации умножения.
+                i_phasor = i_phasor.astype(np.complex128)
+                u_phasor = u_phasor.astype(np.complex128)
             _, p_act, q_react = calculate_power(u_phasor, i_phasor)
             power_features.append(np.stack([p_act, q_react], axis=1))
         power_data = np.concatenate(power_features, axis=1).astype(np.float32)
@@ -223,6 +234,11 @@ def feature_frame(
             alpha_beta[:, :3] = np.nan
         if u_phases_missing:
             alpha_beta[:, 3:] = np.nan
+
+        # Технические нули нужны только для БПФ. В CSV сохраняем маску через NaN.
+        if not historical and missing_ch.any():
+            raw_values = raw_values.copy()
+            raw_values[:, missing_ch] = np.nan
 
         # Извлекаем метки
         labels = file_data.select(target_cols + ml_cols).to_numpy()

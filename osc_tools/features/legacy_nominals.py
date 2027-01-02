@@ -41,6 +41,16 @@ class LegacyCheck:
     issues: tuple[str, ...]
 
 
+def nominal_key(name: str, number: int, index: Mapping[str, object]) -> str | None:
+    """Единый ключ H. Служебная строка nan не участвует в поиске."""
+    key = name.casefold() if name else ""
+    if key == "nan":
+        return None
+    if not key.strip() or key in index:
+        raise ValueError(f"empty or duplicate nominal name at row {number}")
+    return key
+
+
 class LegacyNominals:
     """Index by historical name only. Never use a DAT or pair hash to select a row."""
 
@@ -61,16 +71,14 @@ class LegacyNominals:
                     raise ValueError(f"wrong nominal column count at row {number}")
                 raw = _Fields(columns, tuple(fields))
                 name = raw[name_column]
-                key = name.casefold()
+                key = nominal_key(name, number, self._rows)
                 row = SourceRow(name, number, raw)
-                if key == "nan":
+                if key is None:
                     self.service_rows.append(row)
-                elif not name.strip() or key in self._rows:
-                    raise ValueError(f"empty or duplicate nominal name at row {number}")
                 else:
                     self._rows[key] = row
 
-    def lookup(self, name):
+    def lookup(self, name: str) -> SourceRow | None:
         return self._rows.get(name.casefold())
 
     def index_for(

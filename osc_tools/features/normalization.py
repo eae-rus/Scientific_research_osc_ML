@@ -3,6 +3,8 @@ import polars as pl
 import numpy as np
 from tqdm.auto import tqdm
 from osc_tools.core.comtrade_custom import Comtrade
+from osc_tools.features.legacy_nominals import nominal_key
+from osc_tools.features.position_norm import FACTORS
 from typing import Dict, Any, Tuple, List, Optional
 import re # Для регулярных выражений
 from typing import List, Set, Union
@@ -1108,85 +1110,61 @@ class CreateNormOsc:
 
 class NormOsc:
     # TODO: Подумать о том, что получается несколько "__init__"
-    def __init__(self, norm_coef_file_path='norm_coef.csv'):
+    def __init__(self, norm_coef_file_path: str | os.PathLike = "norm_coef.csv") -> None:
+        self._positions: dict[str, int] = {}
         if os.path.exists(norm_coef_file_path):
             self.norm_coef = pl.read_csv(norm_coef_file_path, infer_schema_length=None, schema_overrides={"name": pl.String})
+            for i, name in enumerate(self.norm_coef["name"]):
+                key = nominal_key(name, i + 2, self._positions)
+                if key is not None:
+                    self._positions[key] = i
         else:
             self.norm_coef = None
+
+    def lookup(self, name: str) -> pl.DataFrame | None:
+        """Срез исходной таблицы без повторной фильтрации. Сохраняем старый точный регистр."""
+        i = self._positions.get(name.casefold())
+        if i is None or self.norm_coef["name"][i] != name:
+            return None
+        return self.norm_coef.slice(i, 1)
                 
     # TODO: подумать об унификации данной вещи, пока это локальная реализация
     # Пока прост скопировал из raw_to_csv
     def normalize_bus_signals(self, raw_df: pl.DataFrame, file_name: str, yes_prase: str = "YES", is_print_error: bool = False) -> Optional[pl.DataFrame]:
         """Нормализация аналоговых сигналов для каждой секции."""
-        if self.norm_coef is None:
-            return None
-
-        norm_row = self.norm_coef.filter(pl.col("name") == file_name) # Поиск строки нормализации по имени файла
-        if norm_row.is_empty() or yes_prase not in str(norm_row.get_column("norm")[0]): # Проверка наличия строки и разрешения на нормализацию
+        norm_row = self.lookup(file_name)
+        # Совместимость исторических экспортов. Для входов ML используется checked_scale.
+        if norm_row is None or yes_prase not in str(norm_row["norm"][0]):
             if is_print_error:
                 print(f"Предупреждение: {file_name} не найден в файле norm.csv или нормализация не разрешена.")
             return None
 
         new_cols = {}
         for bus in range(1, 9):
-            # Номинальный ток
-            col_name_ip = f"{bus}Ip_base"
-            if col_name_ip in norm_row.columns:
-                val = norm_row.get_column(col_name_ip)[0]
-                if val is not None and not (isinstance(val, float) and np.isnan(val)):
-                    nominal_current = 20 * float(val)
-                    for phase in ['A', 'B', 'C']: # Нормализация токов
-                        current_col_name = f'I | Bus-{bus} | phase: {phase}'
-                        if current_col_name in raw_df.columns:
-                            new_cols[current_col_name] = pl.col(current_col_name) / nominal_current
-
-            # Номинальный ток I0
-            col_name_iz = f"{bus}Iz_base"
-            if col_name_iz in norm_row.columns:
-                val = norm_row.get_column(col_name_iz)[0]
-                if val is not None and not (isinstance(val, float) and np.isnan(val)):
-                    nominal_current_I0 = 5 * float(val)
-                    for phase in ['N']: # Нормализация тока нулевой последовательности
-                        current_I0_col_name = f'I | Bus-{bus} | phase: {phase}'
-                        if current_I0_col_name in raw_df.columns:
-                            new_cols[current_I0_col_name] = pl.col(current_I0_col_name) / nominal_current_I0
-
-            # Номинальное напряжение BB
-            col_name_ub = f"{bus}Ub_base"
-            if col_name_ub in norm_row.columns:
-                val = norm_row.get_column(col_name_ub)[0]
-                if val is not None and not (isinstance(val, float) and np.isnan(val)):
-                    nominal_voltage_bb = 3 * float(val)
-                    for phase in ['A', 'B', 'C', 'AB', 'BC', 'CA', 'N']: # Нормализация напряжений BusBar
-                        voltage_bb_col_name = f'U | BusBar-{bus} | phase: {phase}'
-                        if voltage_bb_col_name in raw_df.columns:
-                            new_cols[voltage_bb_col_name] = pl.col(voltage_bb_col_name) / nominal_voltage_bb
-                        
-                        voltage_short_name = f'U{phase} BB'
-                        if voltage_short_name in raw_df.columns:
-                            new_cols[voltage_short_name] = pl.col(voltage_short_name) / nominal_voltage_bb
-
-            # Номинальное напряжение CL
-            col_name_uc = f"{bus}Uc_base"
-            if col_name_uc in norm_row.columns:
-                val = norm_row.get_column(col_name_uc)[0]
-                if val is not None and not (isinstance(val, float) and np.isnan(val)):
-                    nominal_voltage_cl = 3 * float(val)
-                    for phase in ['A', 'B', 'C', 'AB', 'BC', 'CA', 'N']: # Нормализация напряжений CableLine
-                        voltage_cl_col_name = f'U | CableLine-{bus} | phase: {phase}'
-                        if voltage_cl_col_name in raw_df.columns:
-                            new_cols[voltage_cl_col_name] = pl.col(voltage_cl_col_name) / nominal_voltage_cl
-                        
-                        voltage_short_name = f'U{phase} CL'
-                        if voltage_short_name in raw_df.columns:
-                            new_cols[voltage_short_name] = pl.col(voltage_short_name) / nominal_voltage_cl
+            for quantity, prefix, phases, short in (
+                ("Ip", "I | Bus", ("A", "B", "C"), None),
+                ("Iz", "I | Bus", ("N",), None),
+                ("Ub", "U | BusBar", ("A", "B", "C", "AB", "BC", "CA", "N"), "BB"),
+                ("Uc", "U | CableLine", ("A", "B", "C", "AB", "BC", "CA", "N"), "CL"),
+            ):
+                field = f"{bus}{quantity}_base"
+                if field not in norm_row:
+                    continue
+                value = norm_row[field][0]
+                if value is None or (isinstance(value, float) and np.isnan(value)):
+                    continue
+                divisor = FACTORS[quantity] * float(value)
+                for phase in phases:
+                    column = f"{prefix}-{bus} | phase: {phase}"
+                    if column in raw_df:
+                        new_cols[column] = pl.col(column) / divisor
+                    # В старом экспорте короткие имена перезаписывает последняя секция.
+                    if short and (column := f"U{phase} {short}") in raw_df:
+                        new_cols[column] = pl.col(column) / divisor
 
         if new_cols:
             return raw_df.with_columns(**new_cols)
-        return raw_df
-
-            # TODO: Добавить дифференциальный ток
-            
+        # TODO: Добавить дифференциальный ток
         return raw_df
 
 if __name__ == '__main__':

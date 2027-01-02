@@ -544,23 +544,6 @@ def generate_marking_plots_for_model(
     norm_coef_path = _resolve_norm_coef_path(config, data_dir)
 
     # Подготовка данных
-    dm = DatasetManager(str(data_dir))
-    # Для physics backend на train split нужна отдельная нормализация,
-    # потому что load_train_df() возвращает сырые (ненормализованные) данные,
-    # а precomputed=True для train не предусмотрен.
-    _norm_df = None  # lazy-загрузка при необходимости
-    if split == 'train':
-        data_df = dm.load_train_df() # precomputed=False
-        split_label = 'train'
-    else:
-        data_df = dm.load_test_df(precomputed=True)
-        split_label = 'test'
-    
-    data_df = data_df.with_row_index("row_nr")
-    data_df = prepare_labels_for_experiment(data_df, target_level)
-
-    target_cols = get_target_columns(target_level, data_df)
-
     model_name_cfg = str(config.get('model', {}).get('name', '')).strip()
     backend = inference_backend.strip().lower()
     if backend not in ('auto', 'nn', 'physics'):
@@ -569,6 +552,26 @@ def generate_marking_plots_for_model(
     use_physics = (backend == 'physics') or (
         backend == 'auto' and model_name_cfg.lower() == 'physicsbaseline'
     )
+
+    options = config.get("data", {})
+    dm = DatasetManager(
+        str(data_dir), norm_coef_path=options.get("norm_coef_path"),
+        historical=options.get("historical_precompute", False),
+        voltage_sources=options.get("voltage_sources"),
+    )
+    train_precomputed = not dm.historical and (use_physics or physical_normalization)
+    if split == 'train':
+        data_df = dm.load_train_df(precomputed=train_precomputed)
+        split_label = 'train'
+    else:
+        data_df = dm.load_test_df(precomputed=True)
+        split_label = 'test'
+    _norm_df = None
+
+    data_df = data_df.with_row_index("row_nr")
+    data_df = prepare_labels_for_experiment(data_df, target_level)
+
+    target_cols = get_target_columns(target_level, data_df)
 
     model = None
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
@@ -641,8 +644,8 @@ def generate_marking_plots_for_model(
             signal_cols = current_cols + voltage_cols
             signal_arr = file_df.select(signal_cols).to_numpy().astype(np.float64)
 
-            # Нормализация для train split (test данные уже нормализованы через precomputed)
-            if split == 'train':
+            # Старый train воспроизводим в исходной точности Float64.
+            if dm.historical and split == 'train':
                 if _norm_df is None:
                     _norm_coef_path = dm._get_norm_coef_path()
                     if _norm_coef_path.exists():
@@ -698,8 +701,9 @@ def generate_marking_plots_for_model(
                 target_columns=target_cols,
                 target_level=target_level if target_level != 'base' else 'base_labels',
                 target_window_mode=target_window_mode,
-                physical_normalization=physical_normalization,
-                norm_coef_path=norm_coef_path if physical_normalization else None,
+                # В обычном режиме деление уже выполнено менеджером.
+                physical_normalization=dm.historical and physical_normalization,
+                norm_coef_path=norm_coef_path if dm.historical and physical_normalization else None,
                 num_harmonics=num_harmonics,
                 augment=False
             )

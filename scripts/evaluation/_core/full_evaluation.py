@@ -554,6 +554,7 @@ def evaluate_full_test_dataset(
                 target_level=target_level, eval_split=eval_split,
                 historical=config.get("data", {}).get("historical_precompute", False),
                 min_harmonics=num_harmonics,
+                voltage_sources=config.get("data", {}).get("voltage_sources"),
             )
 
         except (OSError, ValueError, TypeError) as exc:

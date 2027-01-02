@@ -481,9 +481,11 @@ def aggregate_reports(
     source_coverage = None
 
     @cache
-    def verified_inputs(norm_path: str | None, with_coverage: bool) -> dict:
+    def verified_inputs(
+        norm_path: str | None, with_coverage: bool, sources: tuple[tuple[str, str], ...]
+    ) -> dict:
         # One verification per shared dataset and normalization within this report.
-        manager = DatasetManager(data_dir, norm_coef_path=norm_path)
+        manager = DatasetManager(data_dir, norm_coef_path=norm_path, voltage_sources=dict(sources))
         with manager.open_precomputed(full_eval_split, harmonics=9, h1_only=False) as (path, sha, _):
             result = {"features": sha, "manifest": digest(path.with_name(path.name + ".manifest.json"))}
         if with_coverage:
@@ -627,7 +629,10 @@ def aggregate_reports(
                 historical = data_options.get("historical_precompute", False)
                 if not is_physics_baseline and not historical:
                     try:
-                        data = verified_inputs(data_options.get("norm_coef_path"), subtype_policy == SUBTYPE_POLICY)
+                        data = verified_inputs(
+                            data_options.get("norm_coef_path"), subtype_policy == SUBTYPE_POLICY,
+                            tuple(sorted((data_options.get("voltage_sources") or {}).items())),
+                        )
                         inputs = evaluation_inputs(exp_dir, config, data)
                     except (OSError, ValueError, TypeError) as exc:
                         raise EvaluationInputError(f"Invalid {full_eval_split} inputs: {exc}") from exc

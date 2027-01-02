@@ -5,7 +5,8 @@ from collections.abc import Sequence
 import numpy as np
 import polars as pl
 
-from osc_tools.ml.labels import add_base_labels, clean_labels, get_ml_columns
+from osc_tools.io.sample_table import classify_label
+from osc_tools.ml.labels import add_base_labels, get_ml_columns
 
 from .source_splits import SplitLinks, identity
 
@@ -16,18 +17,23 @@ PRESENT = "labels_present"
 
 def prepare_targets(frame: pl.DataFrame) -> pl.DataFrame:
     """Keep evidence of annotation before the consumer's null-to-zero conversion."""
-    fields = get_ml_columns(frame)
+    classified = {}
+    for field in get_ml_columns(frame):
+        labels = classify_label(frame[field])
+        if (labels == -2).any():
+            i = int((labels == -2).arg_max())
+            name = frame["file_name"][i] if "file_name" in frame else "CSV"
+            raise ValueError(f"{name}: invalid ML values in {field}, row {i + 1}")
+        classified[field] = labels
     observed = (
-        pl.any_horizontal(
-            pl.col(c).cast(pl.Float64, strict=False).is_in([0.0, 1.0]).fill_null(False)
-            for c in fields
-        )
-        if fields
-        else pl.lit(False)
+        pl.any_horizontal(pl.col(c) >= 0 for c in classified)
+        if classified else pl.lit(False)
     )
-    return add_base_labels(
-        clean_labels(frame.with_columns(observed.cast(pl.Int8).alias(PRESENT)))
+    marked = frame.with_columns(*classified.values()).with_columns(
+        observed.cast(pl.Int8).alias(PRESENT),
+        *(pl.col(c).clip(lower_bound=0) for c in classified),
     )
+    return add_base_labels(marked)
 
 
 def summarize_files(frame: pl.DataFrame) -> pl.DataFrame:

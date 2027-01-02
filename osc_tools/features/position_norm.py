@@ -24,14 +24,24 @@ def _ps(value):
     return value.upper() if value in ("p", "s", "P", "S") else None
 
 
-def _divisor(row):
-    if isinstance(row.base, bool) or row.quantity not in FACTORS:
+def _divisor(quantity: str, base: float | str) -> float | None:
+    if isinstance(base, bool) or quantity not in FACTORS:
         return None
     try:
-        value = FACTORS[row.quantity] * float(row.base)
+        value = FACTORS[quantity] * float(base)
     except (ValueError, TypeError, OverflowError):
         return None
     return value if value > 0 and isfinite(value) else None
+
+
+def checked_scale(
+    status: str, allowed: Iterable[str], quantity: str, base: float | str
+) -> tuple[str, float | None]:
+    """Проверить разрешение и делитель без предположений о позиции и стороне ТТ/ТН."""
+    if status not in ((allowed,) if isinstance(allowed, str) else allowed):
+        return "denied", None
+    divisor = _divisor(quantity, base)
+    return ("base", None) if divisor is None else ("ok", divisor)
 
 
 def scale_issues(row, cfg_ps):
@@ -44,7 +54,7 @@ def scale_issues(row, cfg_ps):
         yield "ps_mismatch"
     if type(row.bus) is not int or row.bus < 0 or row.quantity not in FACTORS:
         yield "unknown_assignment"
-    elif _divisor(row) is None:
+    elif _divisor(row.quantity, row.base) is None:
         yield "missing_base" if row.base in (None, "") else "invalid_base"
 
 
@@ -107,8 +117,9 @@ class NominalIndex:
         row = self.rows[key]
         if row is None:
             return "conflict", None
-        if row.status not in self.allowed:
-            return "denied", None
+        result = checked_scale(row.status, self.allowed, row.quantity, row.base)
+        if result[0] == "denied":
+            return result
         if (
             type(bus) is not int
             or bus < 0
@@ -120,10 +131,7 @@ class NominalIndex:
             or _ps(row.ps) != _ps(channel["ps"])
         ):
             return "scale", None
-        divisor = _divisor(row)
-        if divisor is None:
-            return "base", None
-        return "ok", divisor
+        return result
 
     def normalize(
         self, channel: Mapping, values: Iterable, *, bus: int, quantity: str

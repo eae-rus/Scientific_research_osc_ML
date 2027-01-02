@@ -22,6 +22,7 @@ import polars as pl
 import numpy as np
 from typing import List, Union, Optional, Tuple
 
+from osc_tools.features import feature_frame as features
 from osc_tools.ml.labels import get_target_columns
 from osc_tools.ml.window_indices import create_indices
 
@@ -43,76 +44,22 @@ class PrecomputedDataset(Dataset):
     # Константы
     FFT_WARMUP = 32  # Точка с которой данные валидны (0-indexed: 31)
     
-    ANALOG_CHANNELS = ['IA', 'IB', 'IC', 'IN', 'UA', 'UB', 'UC', 'UN']
-    SYMMETRIC_COMPONENTS = ['I1', 'I2', 'I0', 'U1', 'U2', 'U0']
-    POWER_COLUMNS = ['P_IA', 'Q_IA', 'P_IB', 'Q_IB', 'P_IC', 'Q_IC', 'P_IN', 'Q_IN']
-    ALPHA_BETA_COLUMNS = ['I_alpha', 'I_beta', 'I_zero', 'U_alpha', 'U_beta', 'U_zero']
+    ANALOG_CHANNELS = list(features.RAW_CHANNELS)
+    SYMMETRIC_COMPONENTS = list(features.SYMMETRIC_CHANNELS)
+    POWER_COLUMNS = features.feature_columns("power", 1)
+    ALPHA_BETA_COLUMNS = list(features.CLARKE_CHANNELS)
 
     @staticmethod
-    def _harmonic_suffix(harmonic_idx: int) -> str:
-        """Суффикс гармоники (h=1 без суффикса)."""
-        return "" if harmonic_idx == 1 else f"_h{harmonic_idx}"
+    def _build_feature_columns(
+        feature_mode: str, num_harmonics: int, legacy_symmetric: bool = False
+    ) -> List[str]:
+        """Для симметричных составляющих модель использует только первую гармонику."""
+        if feature_mode in ("symmetric", "symmetric_polar"):
+            num_harmonics = 1
+            if legacy_symmetric:
+                feature_mode = "symmetric_polar"
+        return features.feature_columns(feature_mode, num_harmonics)
 
-    @classmethod
-    def _build_feature_columns(cls, feature_mode: str, num_harmonics: int, legacy_symmetric: bool = False) -> List[str]:
-        """Формирует список колонок для выбранного режима и числа гармоник."""
-        num_harmonics = max(1, int(num_harmonics))
-
-        if feature_mode == 'raw':
-            return cls.ANALOG_CHANNELS.copy()
-
-        if feature_mode == 'phase_polar':
-            cols = []
-            for ch in cls.ANALOG_CHANNELS:
-                for h in range(1, num_harmonics + 1):
-                    suffix = cls._harmonic_suffix(h)
-                    cols.extend([f'{ch}{suffix}_mag', f'{ch}{suffix}_angle'])
-            return cols
-
-        if feature_mode == 'phase_polar_h1_angle':
-            cols = []
-            for ch in cls.ANALOG_CHANNELS:
-                for h in range(1, num_harmonics + 1):
-                    suffix = cls._harmonic_suffix(h)
-                    cols.append(f'{ch}{suffix}_mag')
-                    if h == 1:
-                        cols.append(f'{ch}{suffix}_angle')
-            return cols
-
-        if feature_mode == 'phase_complex':
-            cols = []
-            for ch in cls.ANALOG_CHANNELS:
-                for h in range(1, num_harmonics + 1):
-                    suffix = cls._harmonic_suffix(h)
-                    cols.extend([f'{ch}{suffix}_re', f'{ch}{suffix}_im'])
-            return cols
-
-        if feature_mode == 'symmetric':
-            # Только h1 — высшие гармоники симм. составляющих избыточны,
-            # физический смысл несёт преимущественно первая гармоника
-            cols = []
-            for comp in cls.SYMMETRIC_COMPONENTS:
-                if legacy_symmetric:
-                    cols.extend([f'{comp}_mag', f'{comp}_angle'])
-                else:
-                    cols.extend([f'{comp}_re', f'{comp}_im'])
-            return cols
-
-        if feature_mode == 'symmetric_polar':
-            # Только h1 — высшие гармоники симм. составляющих избыточны
-            cols = []
-            for comp in cls.SYMMETRIC_COMPONENTS:
-                cols.extend([f'{comp}_mag', f'{comp}_angle'])
-            return cols
-
-        if feature_mode == 'power':
-            return cls.POWER_COLUMNS.copy()
-
-        if feature_mode == 'alpha_beta':
-            return cls.ALPHA_BETA_COLUMNS.copy()
-
-        raise ValueError(f"Неподдерживаемый feature_mode: {feature_mode}")
-    
     def __init__(
         self,
         dataframe: Union[pl.DataFrame, pl.LazyFrame],

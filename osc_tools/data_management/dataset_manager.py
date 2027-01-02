@@ -31,7 +31,9 @@ from osc_tools.io.sample_table import check_sample_step, numeric_samples
 from tqdm import tqdm
 
 from osc_tools.ml.labels import clean_labels, add_base_labels, get_ml_columns
-from osc_tools.features.phasor import sliding_window_fft
+from osc_tools.features.legacy_nominals import LegacyNominals
+from osc_tools.features.position_norm import checked_scale
+from .checked_precompute import choose_voltage, input_quantities, scale_samples, voltage_coverage
 from osc_tools.features import feature_frame as features
 
 
@@ -59,16 +61,28 @@ class DatasetManager:
     # Аналоговые колонки (стандартизированные имена)
     ANALOG_COLS_RAW = list(features.RAW_CHANNELS)
     
-    def __init__(self, data_dir: str, norm_coef_path: Optional[str] = None, *, historical: bool = False) -> None:
+    # Точные статусы прежней таблицы v1.4, без расширения по подстроке.
+    NOMINAL_STATUSES = ("YES", "YES_SCM", "YES_A3", "YES_raw", "YES_A6")
+
+    def __init__(
+        self, data_dir: str, norm_coef_path: Optional[str] = None, *,
+        historical: bool = False, voltage_sources: dict[str, str] | None = None,
+    ) -> None:
         """
         Args:
             data_dir: Путь к директории с датасетами (обычно 'data/ml_datasets')
             norm_coef_path: Путь к файлу коэффициентов нормализации.
+            voltage_sources: Выбор BB или CL по полному file_name при двух источниках.
             historical: Чтение непроверенного CSV и прежние эвристики по всей
                 записи. Только для явного воспроизведения прежних результатов.
         """
         if type(historical) is not bool:
             raise TypeError("expected boolean historical flag")
+        self.voltage_sources = dict(voltage_sources or {})
+        if any(v not in ("BB", "CL") for v in self.voltage_sources.values()):
+            raise ValueError("invalid voltage selection")
+        if historical and self.voltage_sources:
+            raise ValueError("historical mode uses the original voltage selection")
         self.historical = historical
         self.data_dir = Path(data_dir)
         self.custom_norm_path = Path(norm_coef_path) if norm_coef_path else None
@@ -78,7 +92,7 @@ class DatasetManager:
         
     def _get_norm_coef_path(self) -> Path:
         """Возвращает путь к файлу коэффициентов нормализации."""
-        if self.custom_norm_path and self.custom_norm_path.exists():
+        if self.custom_norm_path and (not self.historical or self.custom_norm_path.exists()):
             return self.custom_norm_path
             
         # Пробуем несколько стандартных мест
@@ -105,7 +119,11 @@ class DatasetManager:
         overrides = None
         if not self.historical:
             header = self._split_header(path)
+            labels = [c for c in header if c.startswith("ML_")]
+            if len(set(labels)) != len(labels):
+                raise ValueError("ambiguous ML fields")
             overrides = {"file_name": pl.String}
+            overrides.update(dict.fromkeys(labels, pl.String))
             if "sample" in header:
                 overrides["sample"] = pl.String
             elif require_sample:
@@ -119,6 +137,11 @@ class DatasetManager:
                 raise ValueError("empty source or missing file_name")
             if "sample" in frame.columns:
                 frame = numeric_samples(frame)
+            if require_sample:
+                analogs = set(features.RAW_CHANNELS) | set(input_quantities("BB")) | set(input_quantities("CL"))
+                repeated = [c for c in analogs if header.count(c) > 1]
+                if repeated:
+                    raise ValueError(f"duplicate CSV header: {sorted(repeated)}")
             return prepare_targets(frame)
         return add_base_labels(clean_labels(frame))
 
@@ -224,7 +247,7 @@ class DatasetManager:
         if len(fields) != len(set(fields)):
             raise ValueError("ambiguous ML fields")
         return summarize_files(pl.read_csv(
-            path, columns=["file_name", *fields], infer_schema_length=50000,
+            path, columns=["file_name", *fields], infer_schema_length=0,
             null_values=["NA", "nan", "null", ""],
         ))
 
@@ -453,54 +476,6 @@ class DatasetManager:
         
         return i_cols + u_cols
     
-    def _compute_fft_phasors(self, signal: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        """
-        Вычисляет комплексные фазоры первой гармоники (50 Гц) методом скользящего окна.
-        
-        ВАЖНО: Использует окно Ханнинга для согласованности с 
-        pdr_calculator.sliding_window_fft, который применяется в OscillogramDataset.
-        
-        Args:
-            signal: 1D массив сигнала (Time,)
-            
-        Returns:
-            (real, imag) - Re и Im части фазора для каждой точки.
-            Первые FFT_WINDOW точек содержат 0 (warmup).
-        """
-        phasors = sliding_window_fft(signal, self.FFT_WINDOW, num_harmonics=1)
-        phasors = np.nan_to_num(phasors, nan=0.0, posinf=0.0, neginf=0.0)
-        real = phasors[:, 0].real.astype(np.float32)
-        imag = phasors[:, 0].imag.astype(np.float32)
-        return real, imag
-
-    def _harmonic_suffix(self, harmonic_idx: int) -> str:
-        """Возвращает суффикс для гармоники (h=1 без суффикса)."""
-        return features.harmonic_suffix(harmonic_idx)
-    
-    def _compute_symmetric_components(
-        self, 
-        phasors_a: complex, 
-        phasors_b: complex, 
-        phasors_c: complex
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """
-        Вычисляет симметричные составляющие (прямая, обратная, нулевая).
-        
-        Args:
-            phasors_a, phasors_b, phasors_c: Комплексные фазоры фаз (Time,)
-            
-        Returns:
-            (s1, s2, s0) - комплексные массивы симм. составляющих
-        """
-        a = np.exp(1j * 2 * np.pi / 3)
-        a2 = a * a
-        
-        s0 = (phasors_a + phasors_b + phasors_c) / 3.0
-        s1 = (phasors_a + a * phasors_b + a2 * phasors_c) / 3.0
-        s2 = (phasors_a + a2 * phasors_b + a * phasors_c) / 3.0
-        
-        return s1, s2, s0
-    
     def create_precomputed_test_csv(
         self,
         force: bool = False,
@@ -602,7 +577,10 @@ class DatasetManager:
         def signature() -> dict:
             norm = self.custom_norm_path or self._get_norm_coef_path()
             return {
-                "schema": "dataset-manager-csv-3",
+                "schema": "dataset-manager-csv-4",
+                "voltage_sources": self.voltage_sources.copy(),
+                "allowed": list(self.NOMINAL_STATUSES),
+                "scale": "relative" if norm.exists() else "source",
                 **cache.calculation_inputs(
                     source,
                     norm if self.custom_norm_path or norm.exists() else None,
@@ -642,80 +620,118 @@ class DatasetManager:
     ) -> pl.DataFrame:
         test_df = self._read_source(source_path, require_sample=True)
 
-        # Определяем колонки
-        analog_cols = self._get_standardized_columns(test_df)
         ml_cols = get_ml_columns(test_df)
-        if not self.historical:
+        norm_path = self._get_norm_coef_path()
+        if self.historical:
+            batches = self._historical_groups(test_df, norm_path)
+        else:
             ml_cols.append(PRESENT)
-        # Загружаем коэффициенты нормализации
-        norm_coef_path = self._get_norm_coef_path()
-        norm_df = None
-        if norm_coef_path.exists():
-            try:
-                norm_df = pl.read_csv(norm_coef_path, infer_schema_length=0)
-                print(f"  Коэффициенты нормализации: {norm_coef_path.name}")
-            except Exception as e:
-                if not self.historical:
-                    raise
-                print(f"  Предупреждение: не удалось загрузить коэффициенты: {e}")
-
-        def groups() -> Iterator[tuple[pl.DataFrame, np.ndarray, np.ndarray]]:
-            if self.historical:
-                frames = (
-                    test_df.filter(pl.col("file_name") == name)
-                    for name in test_df["file_name"].unique().to_list()
-                )
-            else:
-                frames = test_df.partition_by("file_name", maintain_order=True)
-            for file_data in tqdm(frames, desc="Предрасчёт признаков"):
-                fname = file_data["file_name"][0]
-                if not self.historical:
-                    selected = analog_cols[4:]
-                    if not any(
-                        c in file_data and file_data[c].null_count() < file_data.height
-                        for c in selected
-                    ):
-                        others = [
-                            c for c in file_data.columns
-                            if c.split(" ")[0] in {"UA", "UB", "UC", "UN", "UAB", "UBC", "UCA", "UAC"}
-                            and c not in selected and file_data[c].null_count() < file_data.height
-                        ]
-                        if others:
-                            raise ValueError(
-                                f"{fname}: missing voltage inputs {selected}, "
-                                f"other measurements {others}"
-                            )
-                analog = file_data.select(analog_cols)
-                raw_values = analog.to_numpy().astype(np.float32)
-                if self.historical:
-                    raw_values = np.nan_to_num(raw_values, nan=0.0)
-                    missing_ch = np.all(np.abs(raw_values) < 1e-10, axis=0)
-                else:
-                    # Измеренный ноль не означает отсутствия канала. Разрывы
-                    # внутри измерения нельзя дополнять нулями перед БПФ.
-                    check_sample_step(file_data)
-                    missing_ch = np.asarray(analog.null_count().row(0)) == analog.height
-                    if missing_ch.all():
-                        raise ValueError(f"{fname}: no measured analog channels")
-                    raw_values[:, missing_ch] = 0
-                    if not np.isfinite(raw_values).all():
-                        raise ValueError(
-                            f"{fname}: incomplete or non-finite analog samples"
-                        )
-                # Применяем нормализацию (если доступна)
-                if norm_df is not None:
-                    raw_values = self._apply_normalization(raw_values, fname, norm_df)
-
-                yield file_data, raw_values, missing_ch
+            table = LegacyNominals(norm_path) if self.custom_norm_path or norm_path.exists() else None
+            batches = self._input_groups(test_df, table)
 
         return features.feature_frame(
-            groups(),
+            batches,
             ml_cols,
             num_harmonics,
             phase_polar_h1_angle_only,
             self.FFT_WINDOW,
             historical=self.historical,
         )
+
+    def _input_groups(
+        self, frame: pl.DataFrame, table: LegacyNominals | None
+    ) -> Iterator[tuple[pl.DataFrame, np.ndarray, np.ndarray]]:
+        """Одна шкала на весь CSV. Короткие имена без таблицы остаются в исходных единицах."""
+        for group in frame.partition_by("file_name", maintain_order=True):
+            name = group["file_name"][0]
+            try:
+                check_sample_step(group)
+                raw, missing = self._group_inputs(group, name, table)
+            except ValueError as exc:
+                raise ValueError(f"{name}: {exc}") from exc
+            yield group, raw, missing
+
+    def _group_inputs(
+        self, group: pl.DataFrame, name: str, table: LegacyNominals | None
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Отсчёты × IA…UN и маска отсутствия. CSV без CFG не подтверждает P/S."""
+        coverage = voltage_coverage(group, {})
+        selected = self.voltage_sources.get(name)
+        if any(stats.infinite for stats in coverage.values()):
+            raise ValueError("non-finite voltage samples")
+        if selected or any(stats.measured for stats in coverage.values()):
+            selected = choose_voltage(coverage, selected)
+        else:
+            # Линейные напряжения не заменяют фазные.
+            lines = [
+                c for c in group.columns
+                if c.split(" ")[0] in {"UAB", "UBC", "UCA", "UAC"}
+                and group[c].null_count() < group.height
+            ]
+            if lines and not any(
+                c in group and group[c].null_count() < group.height
+                for c in features.RAW_CHANNELS[4:]
+            ):
+                raise ValueError(f"missing voltage inputs UA BB/CL, other measurements {lines}")
+
+        raw = np.zeros((group.height, 8), dtype=np.float32)
+        missing = np.ones(8, dtype=bool)
+        measured = {}
+        for i, (role, quantity) in enumerate(input_quantities(selected).items()):
+            if role not in group:
+                continue
+            samples = group[role].cast(pl.Float64)
+            absent = np.isnan(samples.to_numpy())
+            if absent.all():
+                continue
+            if absent.any():
+                raise ValueError(f"{role}: incomplete analog samples")
+            measured[i] = role, quantity, samples
+            missing[i] = False
+        if not measured:
+            raise ValueError("no measured analog channels")
+
+        if table is not None:
+            h, bus = identity(name)
+            if bus is None:
+                raise ValueError("Diff current has no approved bus")
+            row = table.lookup(h)
+            if row is None:
+                raise ValueError("missing nominal name")
+        elif selected:
+            raise ValueError("missing nominal table for BB/CL")
+        for i, (role, quantity, samples) in measured.items():
+            divisor = 1.0
+            if table is not None:
+                if not quantity:
+                    raise ValueError(f"{role}: unknown voltage source")
+                prefix = f"{bus}{quantity}"
+                reason, divisor = checked_scale(
+                    row.fields["norm"], self.NOMINAL_STATUSES, quantity,
+                    row.fields.get(prefix + "_base", ""),
+                )
+                if divisor is None:
+                    raise ValueError(f"{role} {prefix}: {reason} (norm={row.fields['norm']})")
+            scale_samples(samples, divisor, raw[:, i], role)
+        return raw, missing
+
+    def _historical_groups(
+        self, frame: pl.DataFrame, path: Path
+    ) -> Iterator[tuple[pl.DataFrame, np.ndarray, np.ndarray]]:
+        columns = self._get_standardized_columns(frame)
+        norm_df = None
+        if path.exists():
+            try:
+                norm_df = pl.read_csv(path, infer_schema_length=0)
+            except Exception as exc:
+                print(f"  Предупреждение: не удалось загрузить коэффициенты: {exc}")
+        for name in tqdm(frame["file_name"].unique().to_list(), desc="Предрасчёт признаков"):
+            group = frame.filter(pl.col("file_name") == name)
+            raw = np.nan_to_num(group.select(columns).to_numpy().astype(np.float32), nan=0.0)
+            missing = np.all(np.abs(raw) < 1e-10, axis=0)
+            if norm_df is not None:
+                raw = self._apply_normalization(raw, name, norm_df)
+            yield group, raw, missing
 
     def _apply_normalization(
         self, 
@@ -724,7 +740,7 @@ class DatasetManager:
         norm_df: pl.DataFrame
     ) -> np.ndarray:
         """
-        Применяет физическую нормализацию к сырым данным.
+        Только историческая нормировка с частичным делением и поиском YES.
         
         Args:
             raw_values: Массив (Time, 8) с сырыми значениями
@@ -793,62 +809,8 @@ class DatasetManager:
         Returns:
             Список имён колонок
         """
-        num_harmonics = max(1, int(num_harmonics))
+        return features.feature_columns(feature_mode, num_harmonics)
 
-        if feature_mode == 'raw':
-            return ['IA', 'IB', 'IC', 'IN', 'UA', 'UB', 'UC', 'UN']
-        
-        elif feature_mode == 'phase_polar':
-            cols = []
-            for ch in ['IA', 'IB', 'IC', 'IN', 'UA', 'UB', 'UC', 'UN']:
-                for h in range(1, num_harmonics + 1):
-                    suffix = self._harmonic_suffix(h)
-                    cols.extend([f'{ch}{suffix}_mag', f'{ch}{suffix}_angle'])
-            return cols
-
-        elif feature_mode == 'phase_polar_h1_angle':
-            cols = []
-            for ch in ['IA', 'IB', 'IC', 'IN', 'UA', 'UB', 'UC', 'UN']:
-                for h in range(1, num_harmonics + 1):
-                    suffix = self._harmonic_suffix(h)
-                    cols.append(f'{ch}{suffix}_mag')
-                    if h == 1:
-                        cols.append(f'{ch}{suffix}_angle')
-            return cols
-        
-        elif feature_mode == 'symmetric':
-            cols = []
-            for comp in ['I1', 'I2', 'I0', 'U1', 'U2', 'U0']:
-                for h in range(1, num_harmonics + 1):
-                    suffix = self._harmonic_suffix(h)
-                    cols.extend([f'{comp}{suffix}_re', f'{comp}{suffix}_im'])
-            return cols
-        
-        elif feature_mode == 'symmetric_polar':
-            cols = []
-            for comp in ['I1', 'I2', 'I0', 'U1', 'U2', 'U0']:
-                for h in range(1, num_harmonics + 1):
-                    suffix = self._harmonic_suffix(h)
-                    cols.extend([f'{comp}{suffix}_mag', f'{comp}{suffix}_angle'])
-            return cols
-        
-        elif feature_mode == 'phase_complex':
-            cols = []
-            for ch in ['IA', 'IB', 'IC', 'IN', 'UA', 'UB', 'UC', 'UN']:
-                for h in range(1, num_harmonics + 1):
-                    suffix = self._harmonic_suffix(h)
-                    cols.extend([f'{ch}{suffix}_re', f'{ch}{suffix}_im'])
-            return cols
-
-        elif feature_mode == 'power':
-            return ['P_IA', 'Q_IA', 'P_IB', 'Q_IB', 'P_IC', 'Q_IC', 'P_IN', 'Q_IN']
-
-        elif feature_mode == 'alpha_beta':
-            return list(features.CLARKE_CHANNELS)
-        
-        else:
-            raise ValueError(f"Неизвестный feature_mode: {feature_mode}")
-    
     def _load_split(self, split: str, precomputed: bool, filename: str | None) -> pl.DataFrame:
         if precomputed:
             with self.open_precomputed(split, filename) as (_, _, load):

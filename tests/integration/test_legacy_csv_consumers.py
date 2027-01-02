@@ -88,6 +88,10 @@ def test_bus_order_and_positional_reference(tmp_path):
         {c.result.channel["column"]: c.result.values for c in checks}
     )
     assert by_bus(split(positional)) == [[1, 1]] * 4
+    with path.open("a", encoding="utf8") as stream:
+        stream.write(path.read_text(encoding="utf8").splitlines()[1] + "\n")
+    with pytest.raises(ValueError, match="duplicate nominal name"):
+        NormOsc(path)
 
 
 @pytest.mark.parametrize("voltage", ["BB", "CL"])
@@ -136,17 +140,16 @@ def test_precompute_reads_historical_csv(tmp_path, voltage):
     )
     assert result["Target_ML_1"].to_list() == rows["ML_1_1"]
     assert "IA_2" not in result.columns and "TRIP" not in result.columns
-    # The active manager always uses Ub, including for CL. Record the deviation.
-    assert (
-        result.select(dm.ANALOG_COLS_RAW).rows() == [(1, 2, 3, 1, 1, 1, 1, 1)] * points
-    )
-    if voltage == "CL":
-        assert 300 / (3 * 50) == 2 and result["UN"][0] == 1
+    u = 1 if voltage == "BB" else 2
+    assert result.select(dm.ANALOG_COLS_RAW).rows() == [(1, 2, 3, 1, u, u, u, u)] * points
+    old = DatasetManager(str(tmp_path), str(path), historical=True)
+    replay = old.load_test_df(True, "historical.csv")
+    assert replay.select(dm.ANALOG_COLS_RAW).rows() == [(1, 2, 3, 1, 1, 1, 1, 1)] * points
     assert all(p.read_bytes() == raw for p, raw in before.items())
 
 
 def test_legacy_denial_and_partial_scaling(tmp_path):
-    dm = DatasetManager(str(tmp_path))
+    dm = DatasetManager(str(tmp_path), historical=True)
     raw = np.array([[20, 20, 20, 5, 300, 300, 300, 300]], dtype=np.float32)
     old = pl.DataFrame(
         {

@@ -98,13 +98,29 @@ def test_missing_phases_with_alternatives(
     )
     source = tmp_path / dm.TEST_CSV
     frame.write_csv(source)
-    with pytest.raises(ValueError, match=f"missing voltage inputs.*UA BB.*{other[0]}"):
-        dm.load_test_df(True)
-    assert not (tmp_path / dm.PRECOMPUTED_TEST_CSV).exists()
+    (tmp_path / dm.NORM_COEF_CSV).write_text(
+        "name,norm,1Ip_base,1Iz_base,1Ub_base,1Uc_base\nh,YES,1,1,100,50\n", encoding="utf8"
+    )
+    if "UA CL" in other:
+        assert dm.load_test_df(True, "cl.csv")["UA"][0] == pytest.approx(1 / 150)
+    else:
+        with pytest.raises(ValueError, match=f"missing voltage inputs.*UA BB.*{other[0]}"):
+            dm.load_test_df(True)
+        assert not (tmp_path / dm.PRECOMPUTED_TEST_CSV).exists()
     old = DatasetManager(str(tmp_path), historical=True)
     assert old._calculate_csv(source, 1, False)["UA"].sum() == 0
     frame.with_columns(pl.lit(0).alias("UA BB")).write_csv(source)
-    assert dm.load_test_df(True)["labels_present"].to_list() == [0, 1] * 20
+    if "UA CL" in other:
+        with pytest.raises(ValueError, match="both BB and CL"):
+            dm.load_test_df(True)
+        dm = DatasetManager(str(tmp_path), voltage_sources={"h_Bus 1": "BB"})
+    result = dm.load_test_df(True)
+    assert result["UA"][0] == 0 and result["UB"].is_nan().all()
+    assert result["labels_present"].to_list() == [0, 1] * 20
+    if "UA CL" in other:
+        alternate = DatasetManager(str(tmp_path), voltage_sources={"h_Bus 1": "CL"})
+        with pytest.raises(ValueError, match="incompatible"):
+            alternate.load_test_df(True)
 
 
 def test_cache_train_overlap_even_when_payload_equal(tmp_path: Path) -> None:

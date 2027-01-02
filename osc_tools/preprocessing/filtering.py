@@ -201,21 +201,10 @@ class EmptyOscFilter:
             original_df_for_raw_analysis = processed_df.clone() 
             normalized_df_ext = self.normalizer.normalize_bus_signals(processed_df, file_name_for_norm, is_print_error=self.verbose)
             
-            # Проверяем, была ли нормализация успешно применена (например, файл был в таблице norm_coef и norm='YES')
-            # Эта проверка зависит от внутренней логики self.normalizer.normalize_bus_signals
-            # Для упрощения, предполагаем, что если DataFrame изменился, нормализация прошла.
-            # Более точная проверка может потребовать доступ к результатам из normalizer.
-            # Здесь предполагаем, что normalize_bus_signals возвращает измененный df если нормализация удалась,
-            # и исходный (или его копию) если нет.
-            # Однако, по условию, он может вернуть исходный df если файл не найден.
-            # Нужна более явная проверка статуса нормализации от NormOsc.
-            # Пока что используем флаг, как в исходном коде, на основе norm_row:
-            norm_applied_flag = False
-            if self.normalizer.norm_coef is not None: # norm_coef это атрибут NormOsc, который должен быть DataFrame
-                norm_row = self.normalizer.norm_coef.filter(pl.col("name") == file_name_for_norm)
-                if not norm_row.is_empty() and norm_row["norm"][0] == "YES":
-                    norm_applied_flag = True
-            
+            # Нормированные пороги разрешены только при точном YES.
+            norm_row = self.normalizer.lookup(file_name_for_norm)
+            norm_applied_flag = norm_row is not None and norm_row["norm"][0] == "YES"
+
             if norm_applied_flag and normalized_df_ext is not None: # и сам DataFrame был возвращен
                 processed_df = normalized_df_ext
                 use_normalized_thresholds_for_this_file = True

@@ -20,11 +20,13 @@ def _get_test_data_cached(
     *,
     historical: bool = False,
     min_harmonics: int = 1,
+    voltage_sources: dict[str, str] | None = None,
 ) -> EvaluationData:
     """Validate the CSV even on a warm hit, before loading a model."""
     split = str(eval_split or "test").strip().lower()
     manager = DatasetManager(
-        data_dir, norm_coef_path=norm_coef_path, historical=historical
+        data_dir, norm_coef_path=norm_coef_path, historical=historical,
+        voltage_sources=voltage_sources,
     )
     # Full evaluation uses the complete nine-harmonic profile, from which a model
     # selects its input columns. Reduced phase angle tables are not equivalent.

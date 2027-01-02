@@ -123,6 +123,7 @@ def test_groups_repeats_and_zeros(tmp_path: Path) -> None:
     assert result.select("file_name", "sample").equals(
         before.select("file_name", "sample")
     )
+    assert result["Q_IA"].drop_nulls().eq(0).all()  # UA и IA синфазны
     assert result["voltage_source"].to_list() == ["BB", "CL"] * 40
     assert result["UA"].to_list() == [1.0, 2.0] * 40
     assert result["source__UA BB"].null_count() == 40
@@ -766,3 +767,48 @@ def test_pair_representation_controls_analog_transfer(tmp_path: Path) -> None:
     (tmp_path / "BINARY.dat").write_bytes((tmp_path / "FLOAT32.dat").read_bytes())
     with pytest.raises(ValueError, match="named pair changed"):
         correct.load(folder)
+
+@pytest.mark.parametrize("case", ["BB", "CL", "denied", "base", "label", "missing", "zero"])
+def test_evaluation_matches_checked_inputs(tmp_path: Path, case: str) -> None:
+    from osc_tools.data_management.dataset_manager import DatasetManager
+    from scripts.evaluation.evaluation_data import _get_test_data_cached
+
+    kind = "CL" if case == "CL" else "BB"
+    run = replace(example(tmp_path, (kind,)), required_labels=("ML_1_1",), num_harmonics=9)
+    frame = pl.read_csv(run.source)
+    if case in ("missing", "zero"):
+        frame = frame.with_columns(pl.lit(None if case == "missing" else 0).alias("UA BB"))
+    elif case == "label":
+        frame = frame.with_columns(pl.lit(0.5).alias("ML_1_1"))
+    elif case in ("denied", "base"):
+        old, new = ("YES", "NOT_YES") if case == "denied" else ("s,100", "s,")
+        run.nominals.write_text(run.nominals.read_text(encoding="utf8").replace(old, new), encoding="utf8")
+    run = replace(run, source=tmp_path / DatasetManager.TEST_CSV)
+    frame.write_csv(run.source)
+
+    def evaluate() -> pl.DataFrame:
+        data, windows, _ = _get_test_data_cached(
+            str(tmp_path), window_size=32, norm_coef_path=str(run.nominals)
+        )
+        assert windows == list(range(9))
+        return data
+
+    if case in ("denied", "base", "label"):
+        error = "invalid ML" if case == "label" else case
+        with pytest.raises(ValueError, match=error):
+            run.build(tmp_path / "checked")
+        with pytest.raises(ValueError, match=error):
+            evaluate()
+        assert not list(tmp_path.glob("*precomputed*"))
+    elif case == "missing":
+        with pytest.raises(ValueError, match="null sample"):
+            run.build(tmp_path / "checked")
+        result = evaluate()
+        assert result["UA"].is_nan().all() and result["UB"][0] == 1
+        assert result["U1_mag"].is_nan().all() and result["U0_mag"][31] > 0
+    else:
+        checked = run.build(tmp_path / "checked")
+        result = evaluate()
+        assert result["UA"][0] == {"BB": 1, "CL": 2, "zero": 0}[case]
+        columns = [c for c in result.columns if c in checked.columns]
+        assert checked.select(columns).slice(31).equals(result.select(columns).slice(31))
