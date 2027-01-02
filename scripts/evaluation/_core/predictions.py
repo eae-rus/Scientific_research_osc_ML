@@ -11,6 +11,8 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import f1_score
 
+from osc_tools.data_management.label_coverage import subtype_metrics
+
 from scripts.evaluation._core.constants import (
     OZZ_MULTILABEL_TRUE_COLS,
     OZZ_MULTILABEL_PRED_COLS,
@@ -51,6 +53,14 @@ def _ensure_multilabel_ozz(df: pd.DataFrame) -> pd.DataFrame:
     return result
 
 
+def _subtype_names(frame: pd.DataFrame) -> list[str]:
+    names = [c.removeprefix("y_true_") for c in frame if c.startswith("y_true_ML_")]
+    predicted = [c.removeprefix("y_pred_") for c in frame if c.startswith("y_pred_ML_")]
+    if set(names) != set(predicted) or len(names) != len(set(names)) or len(names) != len(predicted):
+        raise ValueError("inconsistent named subtype predictions")
+    return names
+
+
 def _normalize_prediction_columns(df_pred: pd.DataFrame) -> pd.DataFrame:
     """
     Приводит таблицу предсказаний к стандартному формату.
@@ -58,6 +68,13 @@ def _normalize_prediction_columns(df_pred: pd.DataFrame) -> pd.DataFrame:
     Для OZZ single-class (-1/0/1/2) — автоматически конвертирует в multilabel.
     Для single-class base — нормализует к y_true / y_pred.
     """
+    names = _subtype_names(df_pred)
+    if names:
+        columns = [f"{prefix}_{name}" for prefix in ("y_true", "y_pred") for name in names]
+        if not df_pred[columns].isin([0, 1]).all().all():
+            raise ValueError("expected binary subtype predictions")
+        return df_pred.astype(dict.fromkeys(columns, "uint8"))
+
     # Multilabel OZZ формат (6 столбцов)
     if 'y_true_ozz' in df_pred.columns:
         result = df_pred[OZZ_MULTILABEL_ALL_COLS].copy()
@@ -126,6 +143,14 @@ def load_best_final_predictions(exp_dir: Path, eval_split: str = 'test') -> Dict
 
 def _compute_f1_for_pred_df(df: pd.DataFrame) -> float:
     """Универсальный расчёт macro F1 для pred_df (single-class или multilabel)."""
+    names = _subtype_names(df)
+    if names:
+        score = subtype_metrics(
+            names,
+            df[[f"y_true_{name}" for name in names]].to_numpy(),
+            df[[f"y_pred_{name}" for name in names]].to_numpy(),
+        )["macro_f1"]
+        return float(score) if score is not None else np.nan
     if _is_multilabel_pred_df(df):
         f1_vals = []
         for tc, pc in zip(OZZ_MULTILABEL_TRUE_COLS, OZZ_MULTILABEL_PRED_COLS):
@@ -141,6 +166,16 @@ def select_best_final_by_test_f1(
     """Выбирает версию весов по максимальному F1-macro на тесте."""
     f1_best = np.nan
     f1_final = np.nan
+
+    if df_best is not None and df_final is not None and not df_best.empty and not df_final.empty:
+        best_names = _subtype_names(df_best)
+        final_names = _subtype_names(df_final)
+        if set(best_names) != set(final_names):
+            raise ValueError("incompatible prediction profiles")
+        if best_names:
+            columns = [f"y_true_{name}" for name in best_names]
+            if not np.array_equal(df_best[columns].to_numpy(), df_final[columns].to_numpy()):
+                raise ValueError("different subtype targets for Best and Final")
 
     if df_best is not None and not df_best.empty:
         f1_best = _compute_f1_for_pred_df(df_best)
@@ -196,7 +231,9 @@ def _save_predictions_csv(
     y_pred: np.ndarray,
     save_path: Path,
     target_level: str = 'base',
-    target_cols: Optional[List[str]] = None
+    target_cols: Optional[List[str]] = None,
+    *,
+    named_subtypes: bool = False,
 ) -> None:
     """
     Сохраняет предсказания в CSV.
@@ -225,6 +262,16 @@ def _save_predictions_csv(
                 y_pred_cls = y_pred_arr.ravel()
             df_out = pd.DataFrame({'y_true': y_true_cls, 'y_pred': y_pred_cls})
 
+        if named_subtypes:
+            # Legacy readers use y_true/y_pred. Their argmax loses simultaneous events.
+            if not target_cols or y_true_arr.ndim != 2 or len(target_cols) != y_true_arr.shape[1]:
+                raise ValueError("missing subtype column names")
+            values = {
+                f"{prefix}_{name}": matrix[:, i].astype(np.uint8)
+                for prefix, matrix in (("y_true", y_true_arr), ("y_pred", y_pred_arr))
+                for i, name in enumerate(target_cols)
+            }
+            df_out = pd.concat([df_out, pd.DataFrame(values)], axis=1)
         df_out.to_csv(save_path, index=False)
     except Exception as exc:
         if _eval_logger:

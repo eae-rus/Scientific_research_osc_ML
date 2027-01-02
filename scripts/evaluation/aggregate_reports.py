@@ -9,6 +9,7 @@
 - CLI-блок ``__main__``.
 """
 import json
+from functools import cache
 import pandas as pd
 from pathlib import Path
 import argparse
@@ -48,8 +49,10 @@ from scripts.evaluation._core.constants import (
 )
 
 from osc_tools.data_management.dataset_manager import DatasetManager
+from osc_tools.data_management.feature_cache import digest
 from osc_tools.data_management.label_coverage import SUBTYPE_POLICY
 from scripts.evaluation._core.cache_and_data import (
+    evaluation_inputs,
     subtype_summary,
     load_existing_summary,
     needs_full_eval_recalc,
@@ -94,6 +97,7 @@ from scripts.evaluation._core.full_evaluation import (
     _evaluate_with_batch_fallback,
     _evaluate_hierarchical_with_batch_fallback,
     evaluate_model_full,
+    EvaluationInputError,
     evaluate_full_test_dataset,
 )
 
@@ -475,6 +479,18 @@ def aggregate_reports(
     # Загружаем существующий отчёт для пропуска уже посчитанных моделей
     existing_df = load_existing_summary(csv_path) if csv_path else None
     source_coverage = None
+
+    @cache
+    def verified_inputs(norm_path: str | None, with_coverage: bool) -> dict:
+        # One verification per shared dataset and normalization within this report.
+        manager = DatasetManager(data_dir, norm_coef_path=norm_path)
+        with manager.open_precomputed(full_eval_split, harmonics=9, h1_only=False) as (path, sha, _):
+            result = {"features": sha, "manifest": digest(path.with_name(path.name + ".manifest.json"))}
+        if with_coverage:
+            other = manager.TRAIN_CSV if full_eval_split == "test" else manager.TEST_CSV
+            source = manager.data_dir / other
+            result["other_split"] = digest(source) if source.is_file() else None
+        return result
     
     # Счётчики для статистики пропусков
     skip_stats = {
@@ -522,7 +538,6 @@ def aggregate_reports(
                 metrics = load_history_as_metrics(history_file)
             config = load_config(config_file) if config_file.exists() else {}
 
-            exp_predictions[exp_dir.name] = load_best_final_predictions(exp_dir, eval_split=full_eval_split)
             
             if not metrics:
                 continue
@@ -532,8 +547,6 @@ def aggregate_reports(
             existing_row = get_existing_row(existing_df, exp_dir.name)
 
             current_target_level = info.get("target_level", "base")
-            if existing_row is not None and 'TargetLevel' in existing_row.index:
-                current_target_level = existing_row.get('TargetLevel', current_target_level)
 
             # Генерация графиков (пропускаем если файл уже существует)
             if plot:
@@ -602,12 +615,26 @@ def aggregate_reports(
             if full_eval:
                 data_options = config.get("data", {})
                 level = str(data_options.get("target_level") or current_target_level).lower()
+                exp_data["TargetLevel"] = level
                 require_hier = level in ("full", "full_by_levels")
                 subtype_policy = None
                 if require_hier or level == "level2":
                     subtype_policy = "historical" if data_options.get("historical_precompute", False) else SUBTYPE_POLICY
                 model_name_cfg = str(config.get('model', {}).get('name', ''))
                 is_physics_baseline = (model_name_cfg == 'PhysicsBaseline')
+
+                inputs = None
+                historical = data_options.get("historical_precompute", False)
+                if not is_physics_baseline and not historical:
+                    try:
+                        data = verified_inputs(data_options.get("norm_coef_path"), subtype_policy == SUBTYPE_POLICY)
+                        inputs = evaluation_inputs(exp_dir, config, data)
+                    except (OSError, ValueError, TypeError) as exc:
+                        raise EvaluationInputError(f"Invalid {full_eval_split} inputs: {exc}") from exc
+                    exp_data["Full Eval Inputs"] = inputs
+                elif historical and existing_row is not None and pd.notna(existing_row.get("Full Eval Inputs")):
+                    # Checked results cannot stand in for a historical replay.
+                    existing_row = None
 
                 if is_physics_baseline:
                     # Для формульной модели: чекпоинтов нет, метрики уже записаны
@@ -637,7 +664,7 @@ def aggregate_reports(
 
                 elif needs_full_eval_recalc(
                     existing_row, require_hierarchical=require_hier,
-                    eval_split=full_eval_split, subtype_policy=subtype_policy,
+                    eval_split=full_eval_split, subtype_policy=subtype_policy, inputs=inputs,
                 ):
                     full_metrics = evaluate_full_test_dataset(exp_dir, config, data_dir, eval_split=full_eval_split)
                     if subtype_policy:
@@ -722,6 +749,8 @@ def aggregate_reports(
                     skip_stats['full_eval_skipped'] += 1
 
             experiments.append(exp_data)
+        except EvaluationInputError:
+            raise
             
         except Exception as e:
             error_msg = f"Ошибка при обработке опыта {exp_dir.name}: {str(e)}"
@@ -748,18 +777,22 @@ def aggregate_reports(
     df = df.fillna(fill)
     df = add_best_final_selection_columns(df)
 
-    # Перезагружаем предсказания (CSV могли появиться после full_eval)
+    # New subtype runs already have verified scores. The single-class engineering
+    # plots cannot represent simultaneous ML outputs. Read other CSVs once.
+    protected = set()
+    if "Full Subtype Policy" in df:
+        protected = set(df.loc[df["Full Subtype Policy"] == SUBTYPE_POLICY, "Experiment"])
     for exp_dir in all_exp_dirs:
-        fresh = load_best_final_predictions(exp_dir, eval_split=full_eval_split)
-        if fresh.get('best') is not None or fresh.get('final') is not None:
-            exp_predictions[exp_dir.name] = fresh
-
-    # Выбор Best/Final по фактическому F1
+        if exp_dir.name not in protected:
+            exp_predictions[exp_dir.name] = load_best_final_predictions(
+                exp_dir, eval_split=full_eval_split
+            )
     prediction_selection_df, selected_by_experiment = choose_selected_predictions_per_experiment(exp_predictions)
-    if not prediction_selection_df.empty and "Full Subtype Policy" in df:
-        # Legacy prediction CSVs do not carry the named subtype mask.
-        protected = df.loc[df["Full Subtype Policy"] == SUBTYPE_POLICY, "Experiment"]
-        prediction_selection_df = prediction_selection_df[~prediction_selection_df["Experiment"].isin(protected)]
+    # The engineering plots use one class per example, except the separate OZZ profile.
+    for name, selected in list(selected_by_experiment.items()):
+        if any(c.startswith("y_true_ML_") for c in selected):
+            protected.add(name)
+            del selected_by_experiment[name]
     if not prediction_selection_df.empty:
         df = df.merge(prediction_selection_df, how='left', on='Experiment', suffixes=('', '_pred'))
         if 'Selected Weights_pred' in df.columns:
@@ -791,7 +824,7 @@ def aggregate_reports(
             )
         else:
             print("[!] Не удалось сопоставить предсказания с моделями для инженерных графиков.")
-    elif out_path:
+    elif out_path and not protected:
         print(f"[!] CSV-файлы предсказаний ({full_eval_split}_predictions_best/final.csv) не найдены.")
         print("    Запустите с --full-eval чтобы пересчитать и создать файлы предсказаний.")
 

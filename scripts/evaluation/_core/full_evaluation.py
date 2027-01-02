@@ -664,7 +664,8 @@ def evaluate_full_test_dataset(
                             best_metrics['y_pred'],
                             exp_dir / f'{str(eval_split).lower()}_predictions_best.csv',
                             target_level=target_level,
-                            target_cols=target_cols
+                            target_cols=target_cols,
+                            named_subtypes="subtypes" in best_metrics,
                         )
                 if used_device.type != device.type:
                     device = used_device
@@ -738,7 +739,8 @@ def evaluate_full_test_dataset(
                             final_metrics['y_pred'],
                             exp_dir / f'{str(eval_split).lower()}_predictions_final.csv',
                             target_level=target_level,
-                            target_cols=target_cols
+                            target_cols=target_cols,
+                            named_subtypes="subtypes" in final_metrics,
                         )
                 if used_device.type != device.type:
                     device = used_device

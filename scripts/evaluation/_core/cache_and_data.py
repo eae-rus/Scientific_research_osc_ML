@@ -5,7 +5,9 @@
 """
 import json
 import math
+from hashlib import sha256
 
+from osc_tools.data_management.feature_cache import digest
 from osc_tools.data_management.label_coverage import SUBTYPE_POLICY, subtype_counts
 import sys
 import pandas as pd
@@ -80,12 +82,34 @@ def _valid_subtype_summary(row: pd.Series) -> bool:
     return True
 
 
+def evaluation_inputs(exp_dir: Path, config: dict, data: dict) -> str:
+    """Identify checkpoints and the actual evaluation settings, including name-based defaults."""
+    weights = {}
+    for tag in ("best", "final"):
+        path = exp_dir / f"{tag}_model.pt"
+        weights[tag] = digest(path) if path.is_file() else None
+    config_hash = sha256(
+        json.dumps(config, sort_keys=True, allow_nan=False).encode()
+    ).hexdigest()
+    return json.dumps(
+        {
+            "experiment": exp_dir.name,
+            "config_sha256": config_hash,
+            "weights": weights,
+            "data": data,
+        },
+        sort_keys=True,
+        allow_nan=False,
+    )
+
+
 def needs_full_eval_recalc(
     existing_row: Optional[pd.Series],
     require_hierarchical: bool = False,
     eval_split: str = 'test',
     *,
     subtype_policy: str | None = None,
+    inputs: str | None = None,
 ) -> bool:
     """
     Проверяет, нужен ли пересчёт full_eval для данной модели.
@@ -100,6 +124,8 @@ def needs_full_eval_recalc(
     if existing_row is None:
         return True
 
+    if inputs is not None and existing_row.get("Full Eval Inputs") != inputs:
+        return True
     if subtype_policy is not None:
         stored = existing_row.get("Full Subtype Policy")
         if ("historical" if pd.isna(stored) else stored) != subtype_policy:
